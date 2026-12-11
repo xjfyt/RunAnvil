@@ -61,8 +61,16 @@ struct ManifestEntry {
     sha256: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComponentScope {
+    All,
+    Native,
+    Coreutils,
+    FastshOnly,
+}
+
 pub(crate) struct Components {
-    directory: Option<PathBuf>,
+    bin: Option<PathBuf>,
     coreutils: Option<PathBuf>,
     fastsh: Option<PathBuf>,
     aliases: BTreeSet<String>,
@@ -70,12 +78,22 @@ pub(crate) struct Components {
 
 impl Components {
     pub(crate) fn load(directory: Option<&Path>) -> io::Result<Self> {
+        Self::load_with_scope(directory, ComponentScope::All)
+    }
+
+    pub(crate) fn load_with_scope(
+        directory: Option<&Path>,
+        scope: ComponentScope,
+    ) -> io::Result<Self> {
         let mut result = Self {
-            directory: None,
+            bin: None,
             coreutils: None,
             fastsh: None,
             aliases: BTreeSet::new(),
         };
+        if scope == ComponentScope::Native {
+            return Ok(result);
+        }
         let Some(directory) = directory else {
             return Ok(result);
         };
@@ -95,15 +113,20 @@ impl Components {
             return Err(invalid("组件清单版本或平台不受支持"));
         }
 
-        result.coreutils =
-            validate_component(&directory, ComponentId::Coreutils, manifest.coreutils)?;
-        result.fastsh = validate_component(&directory, ComponentId::Fastsh, manifest.fastsh)?;
-        result.aliases = validate_aliases(
-            &directory.join("bin"),
-            result.coreutils.as_deref(),
-            manifest.coreutils_aliases,
-        )?;
-        result.directory = Some(directory);
+        if matches!(scope, ComponentScope::All | ComponentScope::Coreutils) {
+            result.coreutils =
+                validate_component(&directory, ComponentId::Coreutils, manifest.coreutils)?;
+            let bin = directory.join("bin");
+            result.aliases = validate_aliases(
+                &bin,
+                result.coreutils.as_deref(),
+                manifest.coreutils_aliases,
+            )?;
+            result.bin = Some(bin);
+        }
+        if matches!(scope, ComponentScope::All | ComponentScope::FastshOnly) {
+            result.fastsh = validate_component(&directory, ComponentId::Fastsh, manifest.fastsh)?;
+        }
         Ok(result)
     }
 
@@ -115,9 +138,7 @@ impl Components {
     }
 
     pub(crate) fn bin(&self) -> Option<PathBuf> {
-        self.directory
-            .as_ref()
-            .map(|directory| directory.join("bin"))
+        self.bin.clone()
     }
 
     pub(crate) fn capabilities(&self) -> Value {
@@ -215,4 +236,90 @@ fn validate_aliases(
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let name = format!(
+                "runanvil-component-{}-{}",
+                std::process::id(),
+                NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = std::env::temp_dir().join(name);
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn configure(&self) {
+            let coreutils = b"coreutils fixture";
+            let fastsh = b"fastsh fixture";
+            fs::write(self.0.join("coreutils.exe"), coreutils).unwrap();
+            fs::write(self.0.join("fastsh.exe"), fastsh).unwrap();
+            let manifest = json!({
+                "schemaVersion": 1,
+                "platform": WINDOWS_X64,
+                "coreutils": { "version": COREUTILS_VERSION, "sha256": format!("{:x}", Sha256::digest(coreutils)) },
+                "fastsh": { "version": FASTSH_VERSION, "sha256": format!("{:x}", Sha256::digest(fastsh)) },
+                "coreutilsAliases": [],
+            });
+            fs::write(self.0.join("manifest.json"), manifest.to_string()).unwrap();
+        }
+
+        fn open(&self, scope: ComponentScope) -> io::Result<Components> {
+            Components::load_with_scope(Some(&self.0), scope)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            for name in ["manifest.json", "coreutils.exe", "fastsh.exe"] {
+                let _ = fs::remove_file(self.0.join(name));
+            }
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn native_commands_do_not_read_the_bundle() {
+        let fixture = Fixture::new();
+        assert!(fixture.open(ComponentScope::Native).is_ok());
+        assert!(fixture.open(ComponentScope::All).is_err());
+    }
+
+    #[test]
+    fn coreutils_ignores_unselected_fastsh_but_discovery_still_checks_it() {
+        let fixture = Fixture::new();
+        fixture.configure();
+        fs::write(fixture.0.join("fastsh.exe"), b"unexpected component").unwrap();
+        let components = fixture.open(ComponentScope::Coreutils).unwrap();
+
+        assert!(components.executable(ComponentId::Coreutils).is_some());
+        assert!(components.executable(ComponentId::Fastsh).is_none());
+        assert!(fixture.open(ComponentScope::All).is_err());
+    }
+
+    #[test]
+    fn hosted_fastsh_excludes_coreutils_and_alias_path() {
+        let fixture = Fixture::new();
+        fixture.configure();
+        fs::write(fixture.0.join("coreutils.exe"), b"unexpected component").unwrap();
+        let components = fixture.open(ComponentScope::FastshOnly).unwrap();
+
+        assert!(components.executable(ComponentId::Fastsh).is_some());
+        assert!(components.executable(ComponentId::Coreutils).is_none());
+        assert!(components.bin().is_none());
+        assert!(fixture.open(ComponentScope::All).is_err());
+        fs::write(fixture.0.join("fastsh.exe"), b"unexpected component").unwrap();
+        assert!(fixture.open(ComponentScope::FastshOnly).is_err());
+    }
 }

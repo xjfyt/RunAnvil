@@ -17,7 +17,10 @@ impl Child {
             .args(&spec.args)
             .current_dir(&spec.cwd)
             .env_clear()
-            .envs(child_env(spec)?)
+            .envs(child_env(
+                Some(&spec.bundle_dir),
+                spec.fastsh_root.as_deref(),
+            )?)
             .process_group(0)
             .stdin(if spec.inherit_stdin {
                 Stdio::inherit()

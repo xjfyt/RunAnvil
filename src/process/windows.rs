@@ -20,7 +20,7 @@ use windows_sys::Win32::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     },
     System::{
-        Console::{GetStdHandle, STD_INPUT_HANDLE},
+        Console::{GetStdHandle, STD_HANDLE, STD_INPUT_HANDLE},
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -39,6 +39,13 @@ use windows_sys::Win32::{
     },
 };
 
+#[cfg(target_arch = "x86_64")]
+use windows_sys::Win32::System::{
+    Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE},
+    JobObjects::IsProcessInJob,
+    Threading::INFINITE,
+};
+
 pub(super) struct Child {
     process: OwnedHandle,
     job: OwnedHandle,
@@ -49,55 +56,18 @@ pub(super) struct Child {
 
 impl Child {
     pub(super) fn spawn(spec: &ProcessSpec) -> io::Result<Self> {
-        let application = wide_z(spec.program.as_os_str())?;
-        let command = std::iter::once(spec.program.as_os_str())
-            .chain(spec.args.iter().map(OsString::as_os_str));
-        let mut command_line = command_line(command)?;
-        let environment = environment_block(spec)?;
-        let cwd = wide_z(spec.cwd.as_os_str())?;
         let (stdout, out_child) = Pipe::new()?;
         let (stderr, err_child) = Pipe::new()?;
         let stdin = stdin_handle(spec.inherit_stdin)?;
-        let handles = [
-            stdin.as_raw_handle(),
-            out_child.as_raw_handle(),
-            err_child.as_raw_handle(),
-        ];
-        let mut attributes = HandleList::new(&handles)?;
+        let environment = environment_block(Some(&spec.bundle_dir), spec.fastsh_root.as_deref())?;
         let job = create_job()?;
-        let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
-        startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = handles[0];
-        startup.StartupInfo.hStdOutput = handles[1];
-        startup.StartupInfo.hStdError = handles[2];
-        startup.lpAttributeList = attributes.as_mut_ptr();
-        let mut information = PROCESS_INFORMATION::default();
-        // SAFETY: all pointers refer to live, initialized buffers. Only the writable,
-        // NUL-terminated command line is mutated. The kernel copies the environment.
-        let created = unsafe {
-            CreateProcessW(
-                application.as_ptr(),
-                command_line.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                CREATE_NO_WINDOW
-                    | CREATE_SUSPENDED
-                    | CREATE_UNICODE_ENVIRONMENT
-                    | EXTENDED_STARTUPINFO_PRESENT,
-                environment.as_ptr().cast(),
-                cwd.as_ptr(),
-                &startup.StartupInfo,
-                &mut information,
-            )
-        };
-        if created == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: successful CreateProcessW transfers ownership of these two handles.
-        let process = unsafe { OwnedHandle::from_raw_handle(information.hProcess) };
-        let primary = unsafe { OwnedHandle::from_raw_handle(information.hThread) };
+        let (process, primary) = spawn_suspended(
+            &spec.program,
+            &spec.args,
+            &spec.cwd,
+            &environment,
+            [&stdin, &out_child, &err_child],
+        )?;
         // The child cannot spawn descendants before joining its job.
         if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
             let error = io::Error::last_os_error();
@@ -105,9 +75,7 @@ impl Child {
             unsafe { TerminateProcess(process.as_raw_handle(), 1) };
             return Err(error);
         }
-        if unsafe { ResumeThread(primary.as_raw_handle()) } == u32::MAX {
-            return Err(io::Error::last_os_error());
-        }
+        resume(&primary)?;
         Ok(Self {
             process,
             job,
@@ -120,13 +88,7 @@ impl Child {
     pub(super) fn wait_status(&mut self) -> io::Result<Option<Option<i32>>> {
         // Waiting for the signal first distinguishes a legitimate status of 259 from STILL_ACTIVE.
         match unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } {
-            WAIT_OBJECT_0 => {
-                let mut code = 0;
-                if unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) } == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(Some(Some(code as i32)))
-            }
+            WAIT_OBJECT_0 => Ok(Some(Some(exit_code(&self.process)? as i32))),
             WAIT_TIMEOUT => Ok(None),
             _ => Err(io::Error::last_os_error()),
         }
@@ -142,6 +104,134 @@ impl Child {
         }
         Ok(())
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn require_host_job() -> io::Result<()> {
+    // SAFETY: GetCurrentProcess returns a pseudo-handle valid in this process.
+    let current = unsafe { GetCurrentProcess() };
+    require_job_membership(
+        in_job(current)?,
+        "host-supervised execution requires an existing Windows Job",
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn execute_host_supervised(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    bundle_dir: Option<&Path>,
+    fastsh_root: Option<&Path>,
+) -> io::Result<u32> {
+    let stdin = stdin_handle(false)?;
+    let stdout = duplicate_std_handle(STD_OUTPUT_HANDLE)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "host stdout is unavailable"))?;
+    let stderr = duplicate_std_handle(STD_ERROR_HANDLE)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "host stderr is unavailable"))?;
+    let environment = environment_block(bundle_dir, fastsh_root)?;
+    let (process, primary) =
+        spawn_suspended(program, args, cwd, &environment, [&stdin, &stdout, &stderr])?;
+    let start = in_job(process.as_raw_handle()).and_then(|assigned| {
+        require_job_membership(assigned, "backend did not inherit a Windows Job")?;
+        resume(&primary)
+    });
+    if let Err(error) = start {
+        // A rejected child is still suspended and may not belong to the host's job.
+        unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+        return Err(error);
+    }
+    drop((primary, stdin, stdout, stderr));
+    // The host owns the process tree, pipes, and all execution deadlines.
+    if unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+        return Err(io::Error::last_os_error());
+    }
+    exit_code(&process)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn in_job(process: HANDLE) -> io::Result<bool> {
+    let mut assigned = 0;
+    // SAFETY: null selects any job membership; assigned is a valid output pointer.
+    if unsafe { IsProcessInJob(process, null_mut(), &mut assigned) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(assigned != 0)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn require_job_membership(assigned: bool, reason: &'static str) -> io::Result<()> {
+    if !assigned {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+    }
+    Ok(())
+}
+
+fn spawn_suspended(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    environment: &[u16],
+    streams: [&OwnedHandle; 3],
+) -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let application = wide_z(program.as_os_str())?;
+    let command = std::iter::once(program.as_os_str()).chain(args.iter().map(OsString::as_os_str));
+    let mut command_line = command_line(command)?;
+    let cwd = wide_z(cwd.as_os_str())?;
+    let handles = streams.map(AsRawHandle::as_raw_handle);
+    let mut attributes = HandleList::new(&handles)?;
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = handles[0];
+    startup.StartupInfo.hStdOutput = handles[1];
+    startup.StartupInfo.hStdError = handles[2];
+    startup.lpAttributeList = attributes.as_mut_ptr();
+    let mut information = PROCESS_INFORMATION::default();
+    // SAFETY: all pointers refer to live buffers. Only the writable, NUL-terminated
+    // command line is mutated. The environment block has a double-NUL terminator.
+    let created = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            command_line.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            CREATE_NO_WINDOW
+                | CREATE_SUSPENDED
+                | CREATE_UNICODE_ENVIRONMENT
+                | EXTENDED_STARTUPINFO_PRESENT,
+            environment.as_ptr().cast(),
+            cwd.as_ptr(),
+            &startup.StartupInfo,
+            &mut information,
+        )
+    };
+    if created == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful CreateProcessW transfers ownership of both handles.
+    Ok(unsafe {
+        (
+            OwnedHandle::from_raw_handle(information.hProcess),
+            OwnedHandle::from_raw_handle(information.hThread),
+        )
+    })
+}
+
+fn resume(primary: &OwnedHandle) -> io::Result<()> {
+    if unsafe { ResumeThread(primary.as_raw_handle()) } == u32::MAX {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn exit_code(process: &OwnedHandle) -> io::Result<u32> {
+    let mut code = 0;
+    if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(code)
 }
 
 impl Drop for Child {
@@ -205,29 +295,8 @@ impl Pipe {
 }
 
 fn stdin_handle(inherit: bool) -> io::Result<OwnedHandle> {
-    if inherit {
-        // SAFETY: GetStdHandle returns a borrowed process handle. Duplicate it
-        // without changing the parent's inherit flag or taking its ownership.
-        let source = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
-        if !source.is_null() && source != INVALID_HANDLE_VALUE {
-            let process = unsafe { GetCurrentProcess() };
-            let mut duplicate = null_mut();
-            if unsafe {
-                DuplicateHandle(
-                    process,
-                    source,
-                    process,
-                    &mut duplicate,
-                    0,
-                    1,
-                    DUPLICATE_SAME_ACCESS,
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            return own_handle(duplicate);
-        }
+    if inherit && let Some(handle) = duplicate_std_handle(STD_INPUT_HANDLE)? {
+        return Ok(handle);
     }
     let name = wide_z(OsStr::new("NUL"))?;
     // SAFETY: the name and attributes are initialized and remain live during the call.
@@ -243,6 +312,33 @@ fn stdin_handle(inherit: bool) -> io::Result<OwnedHandle> {
         )
     })
 }
+
+fn duplicate_std_handle(kind: STD_HANDLE) -> io::Result<Option<OwnedHandle>> {
+    // SAFETY: GetStdHandle returns a borrowed process handle. Duplicate it
+    // without changing the parent's inherit flag or taking its ownership.
+    let source = unsafe { GetStdHandle(kind) };
+    if source.is_null() || source == INVALID_HANDLE_VALUE {
+        return Ok(None);
+    }
+    let process = unsafe { GetCurrentProcess() };
+    let mut duplicate = null_mut();
+    if unsafe {
+        DuplicateHandle(
+            process,
+            source,
+            process,
+            &mut duplicate,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    own_handle(duplicate).map(Some)
+}
+
 fn own_handle(raw: HANDLE) -> io::Result<OwnedHandle> {
     if raw.is_null() || raw == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
@@ -398,10 +494,13 @@ fn system_directory(get: unsafe extern "system" fn(*mut u16, u32) -> u32) -> io:
     Ok(OsString::from_wide(&buffer[..length]))
 }
 
-fn environment_block(spec: &ProcessSpec) -> io::Result<Vec<u16>> {
+fn environment_block(
+    bundle_dir: Option<&Path>,
+    fastsh_root: Option<&Path>,
+) -> io::Result<Vec<u16>> {
     let windows = system_directory(GetWindowsDirectoryW)?;
     let cmd = PathBuf::from(system_directory(GetSystemDirectoryW)?).join("cmd.exe");
-    let mut vars = child_env(spec)?;
+    let mut vars = child_env(bundle_dir, fastsh_root)?;
     vars.extend([
         ("COMSPEC".into(), cmd.into_os_string()),
         ("SYSTEMROOT".into(), windows.clone()),
@@ -420,6 +519,14 @@ fn environment_block(spec: &ProcessSpec) -> io::Result<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn host_supervision_rejects_false_job_membership() {
+        let failure = require_job_membership(false, "missing host Job").unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(failure.to_string(), "missing host Job");
+    }
 
     #[test]
     fn command_line_keeps_coreutils_selector_and_flags_unquoted() {

@@ -1,4 +1,5 @@
 use std::fmt;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::backend::{self, Invocation, NativeCommand, Plan};
-use crate::component::{ComponentId, Components};
+use crate::component::{ComponentId, ComponentScope, Components};
 use crate::process::{self, ProcessOutput, ProcessSpec, Termination};
 
 const MAX_ARGUMENTS: usize = 512;
@@ -75,6 +76,43 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn open(components: Option<&Path>, root: Option<&Path>) -> Result<Self, RuntimeError> {
+        Self::open_inner(components, root, None)
+    }
+
+    pub fn open_for_plan(
+        components: Option<&Path>,
+        root: Option<&Path>,
+        plan: &Plan,
+        host_supervised: bool,
+    ) -> Result<Self, RuntimeError> {
+        if host_supervised {
+            check_host(root)?;
+        }
+        let scope = match plan {
+            Plan::Native { .. } => ComponentScope::Native,
+            Plan::External {
+                component: ComponentId::Coreutils,
+                ..
+            } => ComponentScope::Coreutils,
+            Plan::External {
+                component: ComponentId::Fastsh,
+                ..
+            } if host_supervised => ComponentScope::FastshOnly,
+            Plan::External { .. } => ComponentScope::All,
+        };
+        Self::open_inner(components, root, Some(scope))
+    }
+
+    pub fn plan_args(argv: Vec<String>) -> Result<Plan, RuntimeError> {
+        let invocation = parse_invocation(Some(argv), None)?;
+        backend::plan(invocation).map_err(|error| RuntimeError::new(error.code, error.message))
+    }
+
+    fn open_inner(
+        components: Option<&Path>,
+        root: Option<&Path>,
+        scope: Option<ComponentScope>,
+    ) -> Result<Self, RuntimeError> {
         let root = root.map(canonical_directory).transpose()?;
         let default_cwd = match &root {
             Some(root) => root.clone(),
@@ -84,8 +122,11 @@ impl Runtime {
                 canonical_directory(&cwd)?
             }
         };
-        let components = Components::load(components)
-            .map_err(|error| RuntimeError::new("component_invalid", error.to_string()))?;
+        let components = match scope {
+            Some(scope) => Components::load_with_scope(components, scope),
+            None => Components::load(components),
+        }
+        .map_err(|error| RuntimeError::new("component_invalid", error.to_string()))?;
         Ok(Self {
             components,
             root,
@@ -102,6 +143,7 @@ impl Runtime {
             "components": self.components.capabilities(),
             "rootConfigured": self.root.is_some(),
             "osSandbox": false,
+            "hostSupervisedExec": process::HOST_SUPERVISED_SUPPORTED,
             "limits": {
                 "maxArguments": MAX_ARGUMENTS,
                 "maxCommandBytes": MAX_COMMAND_BYTES,
@@ -128,6 +170,47 @@ impl Runtime {
         cancel: &AtomicBool,
     ) -> Result<RunResult, RuntimeError> {
         self.execute_inner(request, cancel, true)
+    }
+
+    /// Stream command output into a Windows host's inherited pipes. The host Job
+    /// owns the entire tree, wait budget and cancellation.
+    pub fn execute_host_supervised(
+        &self,
+        argv: Vec<String>,
+        requested_cwd: Option<&Path>,
+    ) -> Result<u32, RuntimeError> {
+        check_host(self.root.as_deref())?;
+        let cwd = self.resolve_cwd(requested_cwd)?;
+        let result = match Self::plan_args(argv)? {
+            Plan::Native { command, args } => {
+                let output =
+                    native_execute(command, &args, MAX_COMMAND_BYTES, &AtomicBool::new(false));
+                let mut stdout = io::stdout().lock();
+                stdout
+                    .write_all(&output.stdout)
+                    .and_then(|()| stdout.flush())
+                    .map(|()| output.exit_code.unwrap_or(125) as u32)
+            }
+            Plan::External { component, args } => {
+                let program = self.executable(component)?;
+                let bundle_dir = (component == ComponentId::Coreutils)
+                    .then(|| self.components.bin())
+                    .flatten();
+                let fastsh_root = if component == ComponentId::Fastsh {
+                    self.root.as_deref()
+                } else {
+                    None
+                };
+                process::execute_host_supervised(
+                    program,
+                    &args,
+                    &cwd,
+                    bundle_dir.as_deref(),
+                    fastsh_root,
+                )
+            }
+        };
+        result.map_err(|error| RuntimeError::new("execution_failed", error.to_string()))
     }
 
     fn execute_inner(
@@ -166,12 +249,7 @@ impl Runtime {
                         "当前仅直接 Coreutils argv 执行支持 --stdin",
                     ));
                 }
-                let program = self.components.executable(component).ok_or_else(|| {
-                    RuntimeError::new(
-                        "component_unavailable",
-                        format!("未配置 {} 组件", component.name()),
-                    )
-                })?;
+                let program = self.executable(component)?;
                 let bundle_dir = self
                     .components
                     .bin()
@@ -202,6 +280,15 @@ impl Runtime {
         }
     }
 
+    fn executable(&self, component: ComponentId) -> Result<&Path, RuntimeError> {
+        self.components.executable(component).ok_or_else(|| {
+            RuntimeError::new(
+                "component_unavailable",
+                format!("未配置 {} 组件", component.name()),
+            )
+        })
+    }
+
     fn resolve_cwd(&self, requested: Option<&Path>) -> Result<PathBuf, RuntimeError> {
         let Some(requested) = requested else {
             return Ok(self.default_cwd.clone());
@@ -219,6 +306,17 @@ impl Runtime {
         }
         Ok(cwd)
     }
+}
+
+fn check_host(root: Option<&Path>) -> Result<(), RuntimeError> {
+    if root.is_none() {
+        return Err(RuntimeError::new(
+            "host_supervision_required",
+            "--host-supervised requires --root",
+        ));
+    }
+    process::require_host_supervision()
+        .map_err(|error| RuntimeError::new("host_supervision_required", error.to_string()))
 }
 
 fn canonical_directory(path: &Path) -> Result<PathBuf, RuntimeError> {

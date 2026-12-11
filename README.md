@@ -19,6 +19,8 @@ runanvil run -- "grep ERROR notes.txt | wc -l"
 - `run` 调用固定版本 fastsh 的 POSIX 子集。复合命令按该方言解释。
 - `serve stdio` 面向宿主。`serve mcp` 面向通用 Agent。机器接口默认只供发现。启用执行需经信任的本地客户端显式启动并指定根目录。
 
+Windows 宿主可使用 `exec --host-supervised` 将执行接入已有 Job 和输出流。这个入口供 MiWork 等宿主使用。普通本地脚本继续用 `exec` 或 `run`。
+
 执行使用当前账户的权限。根目录约束工作目录与 fastsh 自身的内建操作，OS 文件和外部进程隔离由宿主提供。
 
 [文档中心](docs/README.md) · [v1 命令和协议](docs/02-接口合同.md) · [实施计划](docs/04-实施计划.md)

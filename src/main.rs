@@ -1,6 +1,5 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::process::ExitCode;
 use std::sync::{Arc, atomic::AtomicBool};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -32,6 +31,9 @@ enum Command {
         /// Forward caller stdin to the direct Coreutils process.
         #[arg(long)]
         stdin: bool,
+        /// Give output, timing and cancellation to an existing Windows host Job.
+        #[arg(long, conflicts_with_all = ["stdin", "json", "timeout_ms", "max_output_bytes"])]
+        host_supervised: bool,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
     },
@@ -79,26 +81,27 @@ struct RunFlags {
     json: bool,
 }
 
-fn main() -> ExitCode {
+fn main() {
     let Cli {
         components,
         root,
         command,
     } = Cli::parse();
-    match dispatch(components, root, command) {
-        Ok(exit) => ExitCode::from(exit),
+    let code = match dispatch(components, root, command) {
+        Ok(exit) => exit,
         Err(error) => {
             let _ = writeln!(io::stderr().lock(), "runanvil: {error}");
-            ExitCode::from(125)
+            125
         }
-    }
+    };
+    std::process::exit(code as i32);
 }
 
 fn dispatch(
     components: Option<PathBuf>,
     root: Option<PathBuf>,
     command: Command,
-) -> Result<u8, Box<dyn std::error::Error>> {
+) -> Result<u32, Box<dyn std::error::Error>> {
     if matches!(
         &command,
         Command::Serve {
@@ -113,27 +116,40 @@ fn dispatch(
         .parent()
         .map(|dir| dir.join("components"))
         .filter(|dir| dir.join("manifest.json").is_file());
-    let runtime = Runtime::open(
-        components.as_deref().or(default_components.as_deref()),
-        root.as_deref(),
-    )?;
+    let components = components.as_deref().or(default_components.as_deref());
+    let open = || Runtime::open(components, root.as_deref());
     match command {
         Command::Capabilities => {
+            let runtime = open()?;
             let mut stdout = io::stdout().lock();
             serde_json::to_writer_pretty(&mut stdout, &runtime.capabilities())?;
             writeln!(stdout)?;
             Ok(0)
         }
-        Command::Exec { flags, argv, stdin } => run(&runtime, flags, Some(argv), None, stdin),
+        Command::Exec {
+            flags,
+            argv,
+            stdin,
+            host_supervised,
+        } => {
+            let plan = Runtime::plan_args(argv.clone())?;
+            let runtime =
+                Runtime::open_for_plan(components, root.as_deref(), &plan, host_supervised)?;
+            if host_supervised {
+                return Ok(runtime.execute_host_supervised(argv, flags.cwd.as_deref())?);
+            }
+            run(&runtime, flags, Some(argv), None, stdin).map(u32::from)
+        }
         Command::Run {
             flags,
             dialect: Dialect::PosixSubset,
             script,
-        } => run(&runtime, flags, None, Some(script), false),
+        } => run(&open()?, flags, None, Some(script), false).map(u32::from),
         Command::Serve {
             protocol,
             allow_execution,
         } => {
+            let runtime = open()?;
             let mode = match protocol {
                 ServeProtocol::Stdio => Protocol::JsonRpc,
                 ServeProtocol::Mcp => Protocol::Mcp,
