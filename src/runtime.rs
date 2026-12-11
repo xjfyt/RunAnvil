@@ -1,0 +1,321 @@
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::backend::{self, Invocation, NativeCommand, Plan};
+use crate::component::{ComponentId, Components};
+use crate::process::{self, ProcessOutput, ProcessSpec, Termination};
+
+const MAX_ARGUMENTS: usize = 512;
+const MAX_COMMAND_BYTES: usize = 16 * 1024;
+const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+const DEFAULT_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_TIMEOUT_MS: u64 = 300_000;
+const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RunRequest {
+    pub argv: Option<Vec<String>>,
+    pub script: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub timeout_ms: Option<u64>,
+    pub max_output_bytes: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunResult {
+    pub stdout_base64: String,
+    pub stderr_base64: String,
+    pub stdout_text: Option<String>,
+    pub stderr_text: Option<String>,
+    pub exit_code: Option<i32>,
+    pub exit_code_scope: &'static str,
+    pub termination: &'static str,
+    pub backend: &'static str,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub capture_complete: bool,
+}
+
+#[derive(Debug)]
+pub struct RuntimeError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl RuntimeError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for RuntimeError {}
+
+pub struct Runtime {
+    components: Components,
+    root: Option<PathBuf>,
+    default_cwd: PathBuf,
+}
+
+impl Runtime {
+    pub fn open(components: Option<&Path>, root: Option<&Path>) -> Result<Self, RuntimeError> {
+        let root = root.map(canonical_directory).transpose()?;
+        let default_cwd = match &root {
+            Some(root) => root.clone(),
+            None => {
+                let cwd = std::env::current_dir()
+                    .map_err(|error| RuntimeError::new("invalid_cwd", error.to_string()))?;
+                canonical_directory(&cwd)?
+            }
+        };
+        let components = Components::load(components)
+            .map_err(|error| RuntimeError::new("component_invalid", error.to_string()))?;
+        Ok(Self {
+            components,
+            root,
+            default_cwd,
+        })
+    }
+
+    pub fn capabilities(&self) -> Value {
+        json!({
+            "schemaVersion": 1,
+            "version": env!("CARGO_PKG_VERSION"),
+            "platform": { "os": std::env::consts::OS, "arch": std::env::consts::ARCH },
+            "registry": backend::capabilities(),
+            "components": self.components.capabilities(),
+            "rootConfigured": self.root.is_some(),
+            "osSandbox": false,
+            "limits": {
+                "maxArguments": MAX_ARGUMENTS,
+                "maxCommandBytes": MAX_COMMAND_BYTES,
+                "defaultOutputBytesPerStream": DEFAULT_OUTPUT_BYTES,
+                "maxOutputBytesPerStream": MAX_OUTPUT_BYTES,
+                "defaultTimeoutMs": DEFAULT_TIMEOUT_MS,
+                "maxTimeoutMs": MAX_TIMEOUT_MS,
+            },
+        })
+    }
+
+    pub fn execute(
+        &self,
+        request: RunRequest,
+        cancel: &AtomicBool,
+    ) -> Result<RunResult, RuntimeError> {
+        self.execute_inner(request, cancel, false)
+    }
+
+    /// Forward local CLI input to a direct Coreutils invocation.
+    pub fn execute_with_stdin(
+        &self,
+        request: RunRequest,
+        cancel: &AtomicBool,
+    ) -> Result<RunResult, RuntimeError> {
+        self.execute_inner(request, cancel, true)
+    }
+
+    fn execute_inner(
+        &self,
+        request: RunRequest,
+        cancel: &AtomicBool,
+        inherit_stdin: bool,
+    ) -> Result<RunResult, RuntimeError> {
+        let invocation = parse_invocation(request.argv, request.script)?;
+        let cwd = self.resolve_cwd(request.cwd.as_deref())?;
+        let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+        if !(1..=MAX_TIMEOUT_MS).contains(&timeout_ms) {
+            return Err(RuntimeError::new(
+                "invalid_budget",
+                "timeoutMs 须在 1 到 300000 之间",
+            ));
+        }
+        let output_limit = request.max_output_bytes.unwrap_or(DEFAULT_OUTPUT_BYTES);
+        if output_limit > MAX_OUTPUT_BYTES {
+            return Err(RuntimeError::new(
+                "invalid_budget",
+                "maxOutputBytes 须在 0 到 1048576 之间",
+            ));
+        }
+        let plan = backend::plan(invocation)
+            .map_err(|error| RuntimeError::new(error.code, error.message))?;
+        match plan {
+            Plan::Native { command, args } => {
+                let output = native_execute(command, &args, output_limit, cancel);
+                Ok(receipt(output, "native", "process"))
+            }
+            Plan::External { component, args } => {
+                if inherit_stdin && component != ComponentId::Coreutils {
+                    return Err(RuntimeError::new(
+                        "unsupported_stdin",
+                        "当前仅直接 Coreutils argv 执行支持 --stdin",
+                    ));
+                }
+                let program = self.components.executable(component).ok_or_else(|| {
+                    RuntimeError::new(
+                        "component_unavailable",
+                        format!("未配置 {} 组件", component.name()),
+                    )
+                })?;
+                let bundle_dir = self
+                    .components
+                    .bin()
+                    .ok_or_else(|| RuntimeError::new("component_unavailable", "未配置组件目录"))?;
+                let output = process::execute(
+                    ProcessSpec {
+                        program: program.to_owned(),
+                        args,
+                        cwd,
+                        inherit_stdin,
+                        bundle_dir,
+                        fastsh_root: (component == ComponentId::Fastsh)
+                            .then(|| self.root.clone())
+                            .flatten(),
+                        timeout: Duration::from_millis(timeout_ms),
+                        output_limit,
+                    },
+                    cancel,
+                )
+                .map_err(|error| RuntimeError::new("execution_failed", error.to_string()))?;
+                let exit_code_scope = if component == ComponentId::Fastsh {
+                    "shell"
+                } else {
+                    "process"
+                };
+                Ok(receipt(output, component.name(), exit_code_scope))
+            }
+        }
+    }
+
+    fn resolve_cwd(&self, requested: Option<&Path>) -> Result<PathBuf, RuntimeError> {
+        let Some(requested) = requested else {
+            return Ok(self.default_cwd.clone());
+        };
+        let cwd = canonical_directory(&self.default_cwd.join(requested))?;
+        if self
+            .root
+            .as_ref()
+            .is_some_and(|root| !cwd.starts_with(root))
+        {
+            return Err(RuntimeError::new(
+                "cwd_outside_root",
+                "工作目录位于配置根目录之外",
+            ));
+        }
+        Ok(cwd)
+    }
+}
+
+fn canonical_directory(path: &Path) -> Result<PathBuf, RuntimeError> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| RuntimeError::new("invalid_cwd", error.to_string()))?;
+    if !canonical.is_dir() {
+        return Err(RuntimeError::new("invalid_cwd", "工作目录必须是实际目录"));
+    }
+    Ok(canonical)
+}
+
+fn parse_invocation(
+    argv: Option<Vec<String>>,
+    script: Option<String>,
+) -> Result<Invocation, RuntimeError> {
+    match (argv, script) {
+        (Some(argv), None) if !argv.is_empty() && argv.len() <= MAX_ARGUMENTS => {
+            let bytes = argv
+                .iter()
+                .map(|arg| arg.len().saturating_add(1))
+                .sum::<usize>();
+            if bytes > MAX_COMMAND_BYTES || argv.iter().any(|arg| arg.contains('\0')) {
+                return Err(RuntimeError::new("invalid_command", "argv 太长或包含 NUL"));
+            }
+            Ok(Invocation::Argv(argv))
+        }
+        (None, Some(script)) if !script.trim().is_empty() => {
+            if script.len() > MAX_COMMAND_BYTES || script.contains('\0') {
+                return Err(RuntimeError::new(
+                    "invalid_command",
+                    "script 太长或包含 NUL",
+                ));
+            }
+            Ok(Invocation::Posix(script))
+        }
+        _ => Err(RuntimeError::new(
+            "invalid_command",
+            "须传入 argv 或 script，argv 最多接受 512 项",
+        )),
+    }
+}
+
+fn native_execute(
+    command: NativeCommand,
+    args: &[String],
+    output_limit: usize,
+    cancel: &AtomicBool,
+) -> ProcessOutput {
+    let mut result = ProcessOutput {
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        exit_code: None,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        termination: Termination::Cancelled,
+        capture_complete: true,
+    };
+    if cancel.load(Ordering::Acquire) {
+        return result;
+    }
+    result.termination = Termination::Exited;
+    result.exit_code = Some(match command {
+        NativeCommand::Echo => {
+            let mut line = args.join(" ").into_bytes();
+            line.push(b'\n');
+            result.stdout_truncated = line.len() > output_limit;
+            line.truncate(output_limit);
+            result.stdout = line;
+            0
+        }
+        NativeCommand::True => 0,
+        NativeCommand::False => 1,
+    });
+    result
+}
+
+fn receipt(
+    output: ProcessOutput,
+    backend: &'static str,
+    exit_code_scope: &'static str,
+) -> RunResult {
+    RunResult {
+        stdout_base64: STANDARD.encode(&output.stdout),
+        stderr_base64: STANDARD.encode(&output.stderr),
+        stdout_text: String::from_utf8(output.stdout).ok(),
+        stderr_text: String::from_utf8(output.stderr).ok(),
+        exit_code: output.exit_code,
+        exit_code_scope,
+        termination: match output.termination {
+            Termination::Exited => "exited",
+            Termination::TimedOut => "timedOut",
+            Termination::Cancelled => "cancelled",
+        },
+        backend,
+        stdout_truncated: output.stdout_truncated,
+        stderr_truncated: output.stderr_truncated,
+        capture_complete: output.capture_complete,
+    }
+}
