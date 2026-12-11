@@ -1,0 +1,639 @@
+{
+  "schemaVersion": 1,
+  "format": "Windows x64 包后 CLI 验收向量。每个用例独立写入 files。stdin 表示通过 exec --stdin 传入的字节。expected.stdout 按 UTF-8 或 base64 比对完整字节，stdoutContains 比对稳定片段。expected.files 列出新增或替换的文件，其余原件须保留。未知命令和工作目录越界在启动后端前失败。",
+  "files": {
+    "source.txt": {
+      "utf8": "alpha\nbeta\ngamma\n"
+    },
+    "left.txt": {
+      "utf8": "a 1\nb 2\n"
+    },
+    "right.txt": {
+      "utf8": "a X\nb Y\n"
+    },
+    "edit.txt": {
+      "utf8": "abcdef\n"
+    },
+    "dos.txt": {
+      "utf8": "first\r\nsecond\r\n"
+    },
+    "duplicates.txt": {
+      "utf8": "alpha\nalpha\nbeta\n"
+    },
+    "中文 空格/nested.txt": {
+      "utf8": "cwd verification\n"
+    },
+    "中文 数据.txt": {
+      "utf8": "A 10\nB 20\n"
+    },
+    "other.txt": {
+      "utf8": "A 10\nB 30\n"
+    },
+    "data.json": {
+      "utf8": "{\"count\":2}\n"
+    },
+    "binary.dat": {
+      "base64": "AP8KAAQ="
+    },
+    "legacy.txt": {
+      "base64": "1tDOxA=="
+    }
+  },
+  "cases": [
+    {
+      "id": "native-echo",
+      "argv": [
+        "echo",
+        "你好",
+        "literal $PATH"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "native",
+        "stdout": "你好 literal $PATH\n"
+      }
+    },
+    {
+      "id": "native-echo-empty",
+      "argv": [
+        "echo",
+        ""
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "native",
+        "stdout": "\n"
+      }
+    },
+    {
+      "id": "native-true",
+      "argv": [
+        "true"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "native",
+        "stdout": ""
+      }
+    },
+    {
+      "id": "native-false",
+      "argv": [
+        "false"
+      ],
+      "expected": {
+        "cliExit": 1,
+        "backend": "native",
+        "stdout": ""
+      }
+    },
+    {
+      "id": "echo-flag",
+      "argv": [
+        "echo",
+        "-n",
+        "message"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "message"
+      }
+    },
+    {
+      "id": "tac",
+      "argv": [
+        "tac",
+        "source.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "gamma\nbeta\nalpha\n"
+      }
+    },
+    {
+      "id": "seq",
+      "argv": [
+        "seq",
+        "2",
+        "2",
+        "6"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "2\n4\n6\n"
+      }
+    },
+    {
+      "id": "base64",
+      "argv": [
+        "base64",
+        "source.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "YWxwaGEKYmV0YQpnYW1tYQo=\n"
+      }
+    },
+    {
+      "id": "join",
+      "argv": [
+        "join",
+        "left.txt",
+        "right.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "a 1 X\nb 2 Y\n"
+      }
+    },
+    {
+      "id": "paste",
+      "argv": [
+        "paste",
+        "left.txt",
+        "right.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "a 1\ta X\nb 2\tb Y\n"
+      }
+    },
+    {
+      "id": "split",
+      "argv": [
+        "split",
+        "-l",
+        "1",
+        "source.txt",
+        "chunk-"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "",
+        "files": {
+          "chunk-aa": {
+            "utf8": "alpha\n"
+          },
+          "chunk-ab": {
+            "utf8": "beta\n"
+          },
+          "chunk-ac": {
+            "utf8": "gamma\n"
+          }
+        }
+      }
+    },
+    {
+      "id": "truncate",
+      "argv": [
+        "truncate",
+        "-s",
+        "3",
+        "edit.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "",
+        "files": {
+          "edit.txt": {
+            "utf8": "abc"
+          }
+        }
+      }
+    },
+    {
+      "id": "find-printf",
+      "argv": [
+        "find",
+        ".",
+        "-name",
+        "source.txt",
+        "-printf",
+        "%f\\n"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "source.txt\n"
+      }
+    },
+    {
+      "id": "cat-binary",
+      "argv": [
+        "cat",
+        "binary.dat"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": {
+          "base64": "AP8KAAQ="
+        }
+      }
+    },
+    {
+      "id": "cat-binary-stdin",
+      "argv": [
+        "cat"
+      ],
+      "stdin": {
+        "base64": "AP8KAAQ="
+      },
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": {
+          "base64": "AP8KAAQ="
+        }
+      }
+    },
+    {
+      "id": "grep-stdin",
+      "argv": [
+        "grep",
+        "-n",
+        "beta"
+      ],
+      "stdin": {
+        "utf8": "alpha\nbeta\ngamma\n"
+      },
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "2:beta\n"
+      }
+    },
+    {
+      "id": "head-crlf",
+      "argv": [
+        "head",
+        "-n",
+        "1",
+        "dos.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "first\r\n"
+      }
+    },
+    {
+      "id": "tail-crlf",
+      "argv": [
+        "tail",
+        "-n",
+        "1",
+        "dos.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "second\r\n"
+      }
+    },
+    {
+      "id": "sha256",
+      "argv": [
+        "sha256sum",
+        "source.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "4fdbc441ea7b546100e086ac1e4fc5ae6749b7314311c99db05be450eca12996  source.txt\n"
+      }
+    },
+    {
+      "id": "sort-descending",
+      "argv": [
+        "sort",
+        "-r",
+        "source.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "gamma\nbeta\nalpha\n"
+      }
+    },
+    {
+      "id": "sort-literal-operands",
+      "argv": [
+        "sort",
+        "source.txt",
+        "duplicates.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "alpha\nalpha\nalpha\nbeta\nbeta\ngamma\n"
+      }
+    },
+    {
+      "id": "uniq",
+      "argv": [
+        "uniq",
+        "duplicates.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "alpha\nbeta\n"
+      }
+    },
+    {
+      "id": "grep-match",
+      "argv": [
+        "grep",
+        "-n",
+        "beta",
+        "source.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "2:beta\n"
+      }
+    },
+    {
+      "id": "grep-no-match",
+      "argv": [
+        "grep",
+        "unmatched",
+        "source.txt"
+      ],
+      "expected": {
+        "cliExit": 1,
+        "backend": "coreutils",
+        "stdout": ""
+      }
+    },
+    {
+      "id": "wc-lines",
+      "argv": [
+        "wc",
+        "-l",
+        "source.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "3 source.txt\n"
+      }
+    },
+    {
+      "id": "test-bracket",
+      "argv": [
+        "[",
+        "a",
+        "=",
+        "a",
+        "]"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": ""
+      }
+    },
+    {
+      "id": "relative-unicode-cwd",
+      "argv": [
+        "cat",
+        "nested.txt"
+      ],
+      "cwd": "中文 空格",
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "cwd verification\n"
+      }
+    },
+    {
+      "id": "windows-exe-name",
+      "argv": [
+        "BASE64.ExE",
+        "source.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "coreutils",
+        "stdout": "YWxwaGEKYmV0YQpnYW1tYQo=\n"
+      }
+    },
+    {
+      "id": "sed",
+      "argv": [
+        "sed",
+        "-n",
+        "s/B 20/B twenty/p",
+        "中文 数据.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "fastsh",
+        "stdout": "B twenty\n"
+      }
+    },
+    {
+      "id": "awk",
+      "argv": [
+        "awk",
+        "$1 == \"B\" { print $2 }",
+        "中文 数据.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "fastsh",
+        "stdout": "20\n"
+      }
+    },
+    {
+      "id": "jq",
+      "argv": [
+        "jq",
+        "-r",
+        ".count",
+        "data.json"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "fastsh",
+        "stdout": "2\n"
+      }
+    },
+    {
+      "id": "iconv-gbk",
+      "argv": [
+        "iconv",
+        "-f",
+        "gbk",
+        "-t",
+        "utf-8",
+        "legacy.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "fastsh",
+        "stdout": "中文"
+      }
+    },
+    {
+      "id": "rg",
+      "argv": [
+        "rg",
+        "-n",
+        "B 20",
+        "中文 数据.txt"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "fastsh",
+        "stdout": "2:B 20\n"
+      }
+    },
+    {
+      "id": "fd",
+      "argv": [
+        "fd",
+        "nested",
+        "中文 空格",
+        "-t",
+        "f"
+      ],
+      "expected": {
+        "cliExit": 0,
+        "backend": "fastsh",
+        "stdoutContains": "nested.txt"
+      }
+    },
+    {
+      "id": "diff",
+      "argv": [
+        "diff",
+        "-u",
+        "中文 数据.txt",
+        "other.txt"
+      ],
+      "expected": {
+        "cliExit": 1,
+        "backend": "fastsh",
+        "stdoutContains": "+B 30"
+      }
+    },
+    {
+      "id": "mixed-component-pipeline",
+      "script": "base64 source.txt | head -n 1",
+      "expected": {
+        "cliExit": 0,
+        "backend": "fastsh",
+        "stdout": "YWxwaGEKYmV0YQpnYW1tYQo=\n"
+      }
+    },
+    {
+      "id": "quoted-substitution",
+      "script": "printf '%s\\n' \"$(printf '%s' 'Hello 中文')\"",
+      "expected": {
+        "cliExit": 0,
+        "backend": "fastsh",
+        "stdout": "Hello 中文\n"
+      }
+    },
+    {
+      "id": "pipefail",
+      "script": "set -o pipefail; false | true",
+      "expected": {
+        "cliExit": 1,
+        "backend": "fastsh",
+        "stdout": ""
+      }
+    },
+    {
+      "id": "binary-pipeline",
+      "script": "cat binary.dat | cat",
+      "expected": {
+        "cliExit": 0,
+        "backend": "fastsh",
+        "stdout": {
+          "base64": "AP8KAAQ="
+        }
+      }
+    },
+    {
+      "id": "unsupported-for",
+      "script": "for i in one two; do echo \"$i\"; done",
+      "expected": {
+        "cliExit": 1,
+        "backend": "fastsh",
+        "stdout": "",
+        "stderrContains": "shell parse error"
+      }
+    },
+    {
+      "id": "unknown-command",
+      "argv": [
+        "runanvilunknowntest"
+      ],
+      "expected": {
+        "cliExit": 125,
+        "backend": null,
+        "stdout": "",
+        "stderrContains": "unknown_command"
+      }
+    },
+    {
+      "id": "cwd-outside-root",
+      "argv": [
+        "echo",
+        "must not run"
+      ],
+      "cwd": "..",
+      "expected": {
+        "cliExit": 125,
+        "backend": null,
+        "stdout": "",
+        "stderrContains": "cwd_outside_root"
+      }
+    },
+    {
+      "id": "truncation-preserves-bytes",
+      "argv": [
+        "echo",
+        "你好"
+      ],
+      "maxOutputBytes": 2,
+      "expected": {
+        "cliExit": 0,
+        "backend": "native",
+        "stdout": {
+          "base64": "5L0="
+        },
+        "stdoutTruncated": true
+      }
+    },
+    {
+      "id": "timeout",
+      "argv": [
+        "sleep",
+        "5"
+      ],
+      "timeoutMs": 100,
+      "expected": {
+        "cliExit": 124,
+        "backend": "coreutils",
+        "stdout": "",
+        "exitCode": null,
+        "termination": "timedOut",
+        "captureComplete": false
+      }
+    }
+  ]
+}

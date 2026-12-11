@@ -1,0 +1,15 @@
+stages: [check]
+
+windows-x64-check:
+  stage: check
+  tags: [miwork-core-windows-x64]
+  timeout: 20m
+  variables:
+    CARGO_BUILD_JOBS: "4"
+  script:
+    - cargo fmt --all -- --check
+    - if ($LASTEXITCODE -ne 0) { throw 'rustfmt failed' }
+    - cargo clippy --locked --all-targets -- -D warnings
+    - if ($LASTEXITCODE -ne 0) { throw 'clippy failed' }
+    - cargo test --locked
+    - if ($LASTEXITCODE -ne 0) { throw 'cargo test failed' }
