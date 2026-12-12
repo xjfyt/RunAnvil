@@ -854,6 +854,11 @@
       }
     },
     {
+      "id": "outline-builtin-symbols",
+      "argv": ["outline", "--symbols", "--contains", "scan", "sample.rs"],
+      "expected": { "cliExit": 0, "backend": "builtin", "stdout": "sample.rs:2: pub fn scan() -> u32\n" }
+    },
+    {
       "id": "outline-matching-declarations",
       "argv": ["outline", "--match", "fn scan", "sample.rs"],
       "expected": { "cliExit": 0, "backend": "fastsh", "stdout": "sample.rs:2: pub fn scan() -> u32\n" }

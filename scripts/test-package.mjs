@@ -46,6 +46,9 @@ try {
   assert.equal(agent.executionEnabled, undefined);
   assert.equal(agent.limits.maxOutputBytesPerStream, caps.limits.maxOutputBytesPerStream);
   assert.equal(agent.limits.maxTimeoutMs, caps.limits.maxTimeoutMs);
+  assert.equal(caps.registry.symbolOutline, true);
+  assert.equal(summary.registry.symbolOutline, true);
+  assert.equal(registered.get('outline').backend, windows ? 'fastsh' : 'builtin');
   assert.equal(caps.registry.smartDiff, true);
   assert.equal(caps.registry.batchSlice, true);
   assert.equal(summary.registry.batchSlice, true);
