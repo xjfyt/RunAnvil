@@ -492,6 +492,25 @@ mod tests {
     }
 
     #[test]
+    fn fastsh_without_a_worker_preserves_the_plain_slice_example() {
+        let fixture = Fixture::new();
+        fixture.configure();
+        let runtime = crate::runtime::Runtime::open(Some(&fixture.0), None).unwrap();
+        assert_eq!(
+            runtime.compact_capabilities()["registry"]["batchSlice"],
+            false
+        );
+        let view = runtime.agent_capabilities();
+        assert_eq!(
+            view["examples"],
+            json!([
+                {"argv":["slice", "src/main.rs:1-30"]},
+                {"argv":["compact", "build.log"]}
+            ])
+        );
+    }
+
+    #[test]
     fn hosted_fastsh_excludes_coreutils_and_alias_path() {
         let fixture = Fixture::new();
         fixture.configure();

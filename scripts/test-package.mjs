@@ -47,6 +47,9 @@ try {
   assert.equal(agent.limits.maxOutputBytesPerStream, caps.limits.maxOutputBytesPerStream);
   assert.equal(agent.limits.maxTimeoutMs, caps.limits.maxTimeoutMs);
   assert.equal(caps.registry.smartDiff, true);
+  assert.equal(caps.registry.batchSlice, true);
+  assert.equal(summary.registry.batchSlice, true);
+  assert.equal(agent.examples.find(row => row.argv[0] === 'slice').argv[1], '--batch');
   assert.deepEqual(agent.examples.map(row => row.argv[0]),
     ['files', 'ripgrep', 'slice', 'compact', 'diff', 'processes']);
   invoke(['capabilities', '--compact', '--agent'], 2);
