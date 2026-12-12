@@ -193,10 +193,12 @@ impl Connection {
                         Some(&job_id),
                         -32010,
                         &failure.message,
-                        Some(json!({"code":failure.code})),
+                        Some(failure.details()),
                     ),
                     (Protocol::Mcp, Err(failure)) => {
-                        response(&job_id, tool_error(failure.code, &failure.message))
+                        let mut data = failure.details();
+                        data["message"] = json!(failure.message);
+                        response(&job_id, tool_text(data.to_string(), true))
                     }
                 };
 
@@ -258,6 +260,12 @@ fn compact_result(result: RunResult) -> Value {
         "stderrTruncated": result.stderr_truncated,
         "captureComplete": result.capture_complete
     });
+    if let Some(meaning) = result.exit_meaning {
+        visible["exitMeaning"] = json!(meaning);
+    }
+    if let Some(route) = result.fallback {
+        visible["fallback"] = json!(route);
+    }
     for (stream, fallback, text, base64) in [
         (
             "stdout",
@@ -793,6 +801,8 @@ mod tests {
     #[test]
     fn compact_output_selects_encoding_for_each_stream_independently() {
         let result = compact_result(RunResult {
+            fallback: None,
+            exit_meaning: None,
             stdout_base64: String::new(),
             stderr_base64: "/w==".into(),
             stdout_text: Some("ok".into()),

@@ -111,6 +111,10 @@ pub enum NativeCommand {
 }
 
 pub enum Plan {
+    Worker {
+        command: &'static str,
+        args: Vec<OsString>,
+    },
     #[cfg(unix)]
     PosixShell(String),
     Native {
@@ -253,11 +257,22 @@ fn plan_argv(mut argv: Vec<String>) -> Result<Plan, PlanError> {
     if name == "omnidiff" {
         return omnidiff_plan(args);
     }
+    if name == "files" {
+        return Ok(Plan::External {
+            component: ComponentId::Ripgrep,
+            args: crate::files::arguments(args).map_err(PlanError::invalid)?,
+        });
+    }
+    if let Some(command) = worker_name(&name)
+        && (command == "processes" || cfg!(unix))
+    {
+        return Ok(worker_plan(command, args));
+    }
     let direct = match name.as_ref() {
         "ripgrep" => Some(ComponentId::Ripgrep),
         "rg" if cfg!(unix) => Some(ComponentId::Ripgrep),
-        "fd" if cfg!(unix) => Some(ComponentId::Fd),
-        "jq" if cfg!(unix) => Some(ComponentId::Jq),
+        "fd" | "fdfind" if cfg!(unix) => Some(ComponentId::Fd),
+        "jq" | "jqfull" if cfg!(unix) => Some(ComponentId::Jq),
         _ => ComponentId::EXTRAS
             .iter()
             .copied()
@@ -325,6 +340,68 @@ fn plan_argv(mut argv: Vec<String>) -> Result<Plan, PlanError> {
     })
 }
 
+fn worker_name(name: &str) -> Option<&'static str> {
+    ["processes", "slice", "compact"]
+        .into_iter()
+        .find(|item| *item == name)
+}
+
+fn worker_plan(command: &'static str, args: &[String]) -> Plan {
+    Plan::Worker {
+        command,
+        args: args.iter().map(OsString::from).collect(),
+    }
+}
+
+/// The exit value belongs to the selected utility. No classification for shell text.
+pub(crate) fn exit_one_meaning(argv: &[String]) -> Option<&'static str> {
+    let name = normalized_name(argv.first()?);
+    match name.as_ref() {
+        "files" | "ripgrep" | "rg" | "grep" => Some("noMatch"),
+        "diff" | "omnidiff" => Some("different"),
+        _ => None,
+    }
+}
+
+pub(crate) fn has_alternative(argv: &[String]) -> bool {
+    argv.first().is_some_and(|name| {
+        let name = normalized_name(name);
+        name == "omnidiff" || (cfg!(windows) && matches!(name.as_ref(), "slice" | "compact"))
+    })
+}
+
+/// Only called for an already validated argv whose primary component is absent.
+/// An alternate plan is resolved once and never after attempting execution.
+pub(crate) fn fallback_plan(argv: &[String]) -> Option<(&'static str, &'static str, Plan)> {
+    let (command, args) = argv.split_first()?;
+    let name = normalized_name(command);
+    match name.as_ref() {
+        "omnidiff" => {
+            let (context, paths) = match args {
+                [flag, ..] if flag == "--json" => return None,
+                [flag, n, rest @ ..] if flag == "--context" => (n.as_str(), rest),
+                _ => ("1", args),
+            };
+            let [before, after] = paths.last_chunk::<2>()?;
+            let alternate = plan_argv(vec![
+                "diff".into(),
+                "-U".into(),
+                context.into(),
+                "--".into(),
+                before.clone(),
+                after.clone(),
+            ])
+            .ok()?;
+            Some(("omnidiff", "diff", alternate))
+        }
+        "slice" | "compact" if cfg!(windows) => {
+            let command = worker_name(&name)?;
+            Some((command, command, worker_plan(command, args)))
+        }
+        _ => None,
+    }
+}
+
 fn has_sort_dialect_indicator(arg: &str) -> bool {
     matches!(
         arg.as_bytes(),
@@ -334,6 +411,9 @@ fn has_sort_dialect_indicator(arg: &str) -> bool {
 
 fn normalized_name(requested: &str) -> Cow<'_, str> {
     if cfg!(windows) {
+        if !requested.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Cow::Borrowed(requested.strip_suffix(".exe").unwrap_or(requested));
+        }
         let mut lowered = requested.to_ascii_lowercase();
         if let Some(base) = lowered.strip_suffix(".exe") {
             lowered.truncate(base.len());
@@ -427,6 +507,22 @@ fn unix_capabilities() -> Value {
 pub fn capabilities() -> Value {
     let mut registry = base_capabilities();
     let commands = registry["commands"].as_array_mut().expect("command list");
+    commands.push(json!({"name":"files","backend":"ripgrep","origin":"RunAnvil",
+        "usage":"files [--ext EXT] [--glob GLOB] [--exclude GLOB] [--sort path|modified] [--] [DIR ...]"}));
+    commands.push(
+        json!({"name":"processes","backend":"builtin","origin":"RunAnvil",
+        "usage":"processes [--name TEXT] [--pid PID] [--limit N] [--json]"}),
+    );
+    if cfg!(unix) {
+        for (name, backend, origin) in [
+            ("slice", "builtin", "RunAnvil"),
+            ("compact", "builtin", "RunAnvil"),
+            ("fdfind", "fd", "sharkdp/fd"),
+            ("jqfull", "jq", "jqlang/jq"),
+        ] {
+            commands.push(json!({"name":name, "backend":backend, "origin":origin}));
+        }
+    }
     for id in ComponentId::EXTRAS {
         let origin = match id {
             ComponentId::Goawk => "benhoyt/goawk",
@@ -602,19 +698,25 @@ mod tests {
             .collect();
         assert_eq!(
             unique_names.len(),
-            COREUTILS_COMMANDS.len() + FASTSH_COMMANDS.len() + 2 + ComponentId::EXTRAS.len()
+            COREUTILS_COMMANDS.len() + FASTSH_COMMANDS.len() + 4 + ComponentId::EXTRAS.len()
         );
         for entry in commands {
             let name = entry["name"].as_str().unwrap();
-            let Plan::External { component, .. } = plan(if name == "omnidiff" {
-                argv(&[name, "before", "after"])
-            } else {
-                argv(&[name, "--help"])
-            })
-            .unwrap() else {
-                panic!("expected a registered external command for {name}");
+            let input = match name {
+                "omnidiff" => argv(&[name, "before", "after"]),
+                "files" | "processes" => argv(&[name]),
+                _ => argv(&[name, "--help"]),
             };
-            assert_eq!(entry["backend"], component.name(), "{name}");
+            match plan(input).unwrap() {
+                Plan::External { component, .. } => {
+                    assert_eq!(entry["backend"], component.name(), "{name}")
+                }
+                Plan::Worker { command, .. } => {
+                    assert_eq!(command, name);
+                    assert_eq!(entry["backend"], "builtin");
+                }
+                _ => panic!("unexpected route for {name}"),
+            }
         }
         assert!(!unique_names.contains("coreutils-manager"));
     }
@@ -675,6 +777,7 @@ mod tests {
                     assert_eq!(entry["backend"], "system");
                 }
                 Plan::External { component, .. } => assert_eq!(component.name(), entry["backend"]),
+                Plan::Worker { command, .. } => assert_eq!(command, name),
                 Plan::Native { .. } => assert_eq!(name, "echo"),
                 Plan::PosixShell(_) => panic!("argv must never select a shell"),
             }

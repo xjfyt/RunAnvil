@@ -38,6 +38,10 @@ def check(platform, output):
         rejected = subprocess.run([program, "capabilities"], capture_output=True, timeout=15)
         if rejected.returncode != 125 or b"SHA-256" not in rejected.stderr:
             raise ValueError("a modified OmniDiff must fail verification")
+        invalid = subprocess.run([program, "exec", "--allow-fallback", "--json", "--", "omnidiff", "a", "b"],
+                                 capture_output=True, timeout=15)
+        if invalid.returncode != 125 or json.loads(invalid.stderr)["phase"] != "verification":
+            raise ValueError("a modified provider must not trigger fallback")
         subprocess.run([program, "exec", "--", "ripgrep", "--version"], check=True, timeout=15)
 
 

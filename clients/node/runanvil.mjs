@@ -80,16 +80,18 @@ function validateReceipt(value, format) {
  * Paths must be absolute. Keep sessions separate across trust boundaries.
  */
 export async function openRunAnvil({
-  executable, root, allowScripts = false, concurrency = 4, maxQueue = 32,
+  executable, root, allowScripts = false, allowFallback = false, concurrency = 4, maxQueue = 32,
   startupTimeoutMs = 10_000,
 }) {
   if (!isAbsolute(executable) || !isAbsolute(root)) throw new TypeError('absolute paths required');
+  if (typeof allowFallback !== 'boolean') throw new TypeError('allowFallback must be boolean');
   if (typeof allowScripts !== 'boolean') throw new TypeError('allowScripts must be boolean');
   integer(concurrency, 1, 4, 'concurrency');
   integer(maxQueue, 0, 256, 'maxQueue');
   integer(startupTimeoutMs, 1, 300_000, 'startupTimeoutMs');
 
   const args = ['--root', root, 'serve', 'stdio', '--allow-execution'];
+  if (allowFallback) args.push('--allow-fallback');
   if (allowScripts && process.platform !== 'win32') args.push('--allow-scripts');
   const proc = childProcess.spawn(executable, args, {
     cwd: root, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore'],
@@ -225,6 +227,7 @@ export async function openRunAnvil({
     init = await request('initialize', { protocolVersion: 1 }, startupTimeoutMs);
     const caps = init?.capabilities;
     if (init?.protocolVersion !== 1 || init.serverInfo?.name !== 'RunAnvil'
+      || (allowFallback && caps?.runtime?.fallbackEnabled !== true)
       || caps?.executionEnabled !== true || !Array.isArray(caps.outputFormats)
       || !caps.outputFormats.includes('compact') || !Number.isSafeInteger(caps.maxConcurrentRequests)
       || caps.maxConcurrentRequests < 1 || !Number.isSafeInteger(caps.maxRequestBytes)

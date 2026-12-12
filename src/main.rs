@@ -1,3 +1,6 @@
+mod process_list;
+mod text_tools;
+
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, atomic::AtomicBool};
@@ -5,7 +8,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Parser, Subcommand, ValueEnum};
 use runanvil::protocol::{self, Protocol};
-use runanvil::runtime::{RunRequest, Runtime};
+use runanvil::runtime::{RunRequest, Runtime, RuntimeError};
 
 #[derive(Parser)]
 #[command(version, about, propagate_version = true)]
@@ -32,6 +35,9 @@ enum Command {
     Exec {
         #[command(flatten)]
         flags: RunFlags,
+        /// Permit documented pre-launch alternatives when the requested component is absent.
+        #[arg(long, conflicts_with_all = ["host_supervised", "stdin"])]
+        allow_fallback: bool,
         /// Forward caller stdin to a direct command (except fastsh).
         #[arg(long)]
         stdin: bool,
@@ -58,6 +64,9 @@ enum Command {
         /// Permit trusted local callers to execute commands under this account.
         #[arg(long)]
         allow_execution: bool,
+        /// Permit documented pre-launch alternatives when the requested component is absent.
+        #[arg(long, requires = "allow_execution")]
+        allow_fallback: bool,
         /// Permit trusted scripts to call /bin/sh with local user permissions.
         #[cfg(unix)]
         #[arg(long, requires = "allow_execution")]
@@ -94,15 +103,42 @@ struct RunFlags {
 }
 
 fn main() {
+    // Child-only dispatch. Do not parse input paths as global CLI options.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__worker")) {
+        let args: Result<Vec<_>, _> = std::env::args_os()
+            .skip(2)
+            .map(|s| s.into_string())
+            .collect();
+        let result = match args.as_deref() {
+            Ok([cmd, rest @ ..]) if cmd == "processes" => process_list::run(rest),
+            Ok([cmd, rest @ ..]) if matches!(cmd.as_str(), "slice" | "compact") => {
+                text_tools::run(cmd, rest)
+            }
+            _ => Err("invalid worker arguments".to_owned()),
+        };
+        if let Err(error) = result {
+            let _ = writeln!(io::stderr().lock(), "{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let Cli {
         components,
         root,
         command,
     } = Cli::parse();
+    let json_error =
+        matches!(&command, Command::Exec { flags, .. } | Command::Run { flags, .. } if flags.json);
     let code = match dispatch(components, root, command) {
         Ok(exit) => exit,
         Err(error) => {
-            let _ = writeln!(io::stderr().lock(), "runanvil: {error}");
+            if json_error && let Some(failure) = error.downcast_ref::<RuntimeError>() {
+                let mut details = failure.details();
+                details["message"] = serde_json::json!(failure.message);
+                let _ = writeln!(io::stderr().lock(), "{details}");
+            } else {
+                let _ = writeln!(io::stderr().lock(), "runanvil: {error}");
+            }
             125
         }
     };
@@ -124,12 +160,13 @@ fn dispatch(
     {
         return Err("--allow-execution requires --root".into());
     }
-    let default_components = std::env::current_exe()?
+    let executable = std::env::current_exe()?;
+    let default_components = executable
         .parent()
         .map(|dir| dir.join("components"))
         .filter(|dir| dir.join("manifest.json").is_file());
     let components = components.as_deref().or(default_components.as_deref());
-    let open = || Runtime::open(components, root.as_deref());
+    let open = || Runtime::open(components, root.as_deref())?.with_worker(&executable);
     match command {
         Command::Capabilities { compact } => {
             let runtime = open()?;
@@ -147,10 +184,15 @@ fn dispatch(
             argv,
             stdin,
             host_supervised,
+            allow_fallback,
         } => {
             let plan = Runtime::plan_args(argv.clone())?;
-            let runtime =
-                Runtime::open_for_plan(components, root.as_deref(), &plan, host_supervised)?;
+            let mut runtime =
+                Runtime::open_for_plan(components, root.as_deref(), &plan, host_supervised)?
+                    .with_worker(&executable)?;
+            if allow_fallback {
+                runtime = runtime.with_cli_fallback(components, &plan)?;
+            }
             if host_supervised {
                 return Ok(runtime.execute_host_supervised(argv, flags.cwd.as_deref())?);
             }
@@ -173,10 +215,16 @@ fn dispatch(
         Command::Serve {
             protocol,
             allow_execution,
+            allow_fallback,
             #[cfg(unix)]
             allow_scripts,
         } => {
             let runtime = open()?;
+            let runtime = if allow_fallback {
+                runtime.with_fallback()
+            } else {
+                runtime
+            };
             #[cfg(unix)]
             let runtime = if allow_scripts {
                 runtime.with_posix_scripts()
@@ -219,6 +267,13 @@ fn run(
         serde_json::to_writer(&mut stdout, &result)?;
         writeln!(stdout)?;
     } else {
+        if let Some(route) = &result.fallback {
+            writeln!(
+                stderr,
+                "runanvil: {} unavailable, selected {} ({}) before launch",
+                route.requested, route.selected, result.backend
+            )?;
+        }
         stdout.write_all(&STANDARD.decode(&result.stdout_base64)?)?;
         stdout.flush()?;
         stderr.write_all(&STANDARD.decode(&result.stderr_base64)?)?;

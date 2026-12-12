@@ -25,9 +25,10 @@ async function bounded(promise, label) {
 }
 
 class Client {
-  constructor(exe, root, protocol, enabled, scripts) {
+  constructor(exe, root, protocol, enabled, scripts, fallback) {
     const args = ['--root', root, 'serve', protocol];
     if (enabled) args.push('--allow-execution');
+    if (fallback) args.push('--allow-fallback');
     if (scripts && !windows) args.push('--allow-scripts');
     this.child = spawn(exe, args, { cwd: root, windowsHide: true });
     this.lines = createInterface({
@@ -129,10 +130,10 @@ function receipt(response, expectError = false) {
 
 async function tests(exe, fixtures) {
   let passed = 0;
-  async function scenario(label, protocol, enabled, body, { scripts = false } = {}) {
+  async function scenario(label, protocol, enabled, body, { scripts = false, fallback = false } = {}) {
     const root = path.join(fixtures, label);
     await fs.mkdir(root);
-    const client = new Client(exe, root, protocol, enabled, scripts);
+    const client = new Client(exe, root, protocol, enabled, scripts, fallback);
     try {
       await body(client, root);
       console.log('PASS ' + label);
@@ -158,7 +159,7 @@ async function tests(exe, fixtures) {
     assert.deepEqual(caps.result.outputFormats, ['full', 'compact']);
     if (windows) assert.equal(caps.result.runtime.components.fastsh.configured, true);
     const grouped = (await client.request('capabilities', 10, { compact: true })).result;
-    assert.deepEqual(grouped.runtime.registry.commandsByBackend.ripgrep, windows ? ['ripgrep'] : ['ripgrep', 'rg']);
+    assert.deepEqual(grouped.runtime.registry.commandsByBackend.ripgrep, windows ? ['ripgrep', 'files'] : ['ripgrep', 'rg', 'files']);
     assert.equal(grouped.executionEnabled, false);
     assert.equal(grouped.scriptsEnabled, false);
     if (!windows) assert.deepEqual(grouped.runtime.registry.dialects, ['argv']);
@@ -221,6 +222,28 @@ async function tests(exe, fixtures) {
     assert.equal(timeout.captureComplete, false);
     assert.equal((await request(9, { argv: ['false'] })).result.exitCode, 1);
   });
+
+  await scenario('MCP opt-in routes only before launch', 'mcp', true, async (client, root) => {
+    await initializeMcp(client, '2025-11-25');
+    const run = async (id, argv, failed = false) => receipt(await client.request('tools/call', id, {
+      name: 'runanvil_run', arguments: { argv },
+    }), failed);
+    const absent = await run(2, ['omnidiff', '--json', 'a', 'b'], true);
+    assert.equal(absent.code, 'component_unavailable');
+    assert.equal(absent.executionState, 'notStarted');
+    assert.equal(absent.phase, 'selection');
+    await fs.writeFile(path.join(root, 'a'), 'one\n');
+    await fs.writeFile(path.join(root, 'b'), 'two\n');
+    const diff = await run(3, ['omnidiff', 'a', 'b']);
+    assert.equal(diff.exitCode, 1);
+    assert.equal(diff.fallback.selected, 'diff');
+    assert.equal(diff.backend, windows ? 'fastsh' : 'system');
+    const missing = await run(4, ['cat', 'missing']);
+    assert.notEqual(missing.exitCode, 0);
+    assert.equal(missing.fallback, undefined);
+    const error = await run(5, ['files', '..'], true);
+    assert.equal(error.phase, 'validation');
+  }, { fallback: true });
 
   await scenario('MCP discovery default', 'mcp', false, async client => {
     await initializeMcp(client, '2025-11-25');
