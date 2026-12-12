@@ -47,6 +47,8 @@ pub struct RunResult {
     pub fallback: Option<Fallback>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_meaning: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_has_more: Option<bool>,
 }
 
 /// A route chosen before starting any process, never a replay.
@@ -164,6 +166,7 @@ impl Runtime {
             Plan::Native { .. } | Plan::System { .. } | Plan::Worker { .. } => {
                 ComponentScope::Native
             }
+            Plan::LimitedFiles { .. } => ComponentScope::Only(ComponentId::Ripgrep),
             Plan::External { component, .. } => ComponentScope::Only(*component),
             #[cfg(unix)]
             Plan::PosixShell(_) => return Self::open_for_script(components, root),
@@ -280,6 +283,7 @@ impl Runtime {
     pub(crate) fn plan_available(&self, plan: &Plan) -> bool {
         match plan {
             Plan::Worker { .. } => self.has_worker(),
+            Plan::LimitedFiles { .. } => self.components.executable(ComponentId::Ripgrep).is_some(),
             Plan::External { component, .. } => self.components.executable(*component).is_some(),
             Plan::System { name, .. } => backend::system_program(name).is_some(),
             Plan::Native { .. } => true,
@@ -398,6 +402,12 @@ impl Runtime {
         check_host(self.root.as_deref())?;
         let cwd = self.resolve_cwd(requested_cwd)?;
         let result = match Self::plan_args(argv)? {
+            Plan::LimitedFiles { .. } => {
+                return Err(RuntimeError::new(
+                    "invalid_invocation",
+                    "files --limit requires captured execution without --host-supervised",
+                ));
+            }
             Plan::Worker { command, args } => {
                 let (program, args) = self.worker_args(command, args)?;
                 process::execute_host_supervised(&program, &args, &cwd, None, None)
@@ -491,7 +501,19 @@ impl Runtime {
             });
             plan = alternate;
         }
+        let mut file_limit = None;
         let (program, args, backend, shell, bundle_dir) = match plan {
+            Plan::LimitedFiles { args, count, null } => {
+                file_limit = Some((count, null));
+                let component = ComponentId::Ripgrep;
+                (
+                    self.executable(component)?.to_owned(),
+                    args,
+                    component.name(),
+                    false,
+                    None,
+                )
+            }
             Plan::Worker { command, args } => {
                 if inherit_stdin {
                     return Err(RuntimeError::new(
@@ -546,7 +568,7 @@ impl Runtime {
                 (path, args, component.name(), shell, bin)
             }
         };
-        let output = process::execute(
+        let (output, files_has_more) = process::execute_captured(
             ProcessSpec {
                 program,
                 args,
@@ -558,6 +580,7 @@ impl Runtime {
                 output_limit,
             },
             cancel,
+            file_limit,
         )
         .map_err(|error| RuntimeError::new("execution_failed", error.to_string()))?;
         let mut result = receipt(
@@ -567,6 +590,7 @@ impl Runtime {
             compact,
         );
         result.fallback = fallback;
+        result.files_has_more = files_has_more;
         if result.termination == "exited" && result.exit_code == Some(1) {
             result.exit_meaning = meaning;
         }
@@ -744,5 +768,6 @@ fn receipt(
         capture_complete: output.capture_complete,
         fallback: None,
         exit_meaning: None,
+        files_has_more: None,
     }
 }

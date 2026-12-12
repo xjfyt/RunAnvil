@@ -287,6 +287,10 @@ async function tests(exe, fixtures) {
     assert.equal(absent.phase, 'selection');
     await fs.writeFile(path.join(root, 'a'), 'one\n');
     await fs.writeFile(path.join(root, 'b'), 'two\n');
+    const page = await run(6, ['files', '--sort', 'path', '--limit', '1']);
+    assert.equal(page.filesHasMore, true);
+    assert.equal(page.stdout, 'a\n');
+    assert.equal(page.stdoutTruncated, false);
     const diff = await run(3, ['omnidiff', 'a', 'b']);
     assert.equal(diff.exitCode, 1);
     assert.equal(diff.fallback.selected, 'diff');

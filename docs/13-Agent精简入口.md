@@ -10,14 +10,14 @@ runanvil capabilities --agent
 
 | 任务 | 示例 |
 | --- | --- |
-| 列文件 | `{"argv":["files","--ext","rs","src"]}` |
+| 列文件 | `{"argv":["files","--limit","20","--ext","rs","src"]}` |
 | 按字面搜索文本 | `{"argv":["ripgrep","--no-config","-n","-F","--","TODO","src"]}` |
 | 读多段代码 | `{"argv":["slice","--batch","src/main.rs:1-5","src/main.rs:20-24"]}` |
 | 折叠重复日志 | `{"argv":["compact","build.log"]}` |
 | 看代码变化 | `{"argv":["diff","--smart","old.rs","new.rs"]}` |
 | 查本机进程 | `{"argv":["processes","--name","node","--limit","5"]}` |
 
-只需判断目录里有没有目标文件，可将第一条改为 `{"argv":["files","--quiet","--ext","rs","src"]}`，根据退出码判断。读多处代码时，把行号区间放在同一次 `slice --batch` 请求中。路径使用当前目录内普通 UTF-8 文件的相对路径。Windows 的 Rust 嵌入方若只配置了 fastsh、没有为运行时指定工作进程，示例仍为普通 `slice`。
+当 `filesHasMore` 为 `true` 时，当前列表只展示部分匹配，可缩小查询范围。只需判断目录里有没有目标文件，可将第一条改为 `{"argv":["files","--quiet","--ext","rs","src"]}`，根据退出码判断。读多处代码时，把行号区间放在同一次 `slice --batch` 请求中。路径使用当前目录内普通 UTF-8 文件的相对路径。Windows 的 Rust 嵌入方若只配置了 fastsh、没有为运行时指定工作进程，示例仍为普通 `slice`。
 
 ## 接入
 

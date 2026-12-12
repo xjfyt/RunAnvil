@@ -4,7 +4,7 @@ use crate::runtime::{MAX_OUTPUT_BYTES, MAX_TIMEOUT_MS, Runtime};
 use serde_json::{Value, json};
 
 const EXAMPLES: [&[&str]; 6] = [
-    &["files", "--ext", "rs", "src"],
+    &["files", "--limit", "20", "--ext", "rs", "src"],
     &["ripgrep", "--no-config", "-n", "-F", "--", "TODO", "src"],
     &["slice", "--batch", "src/main.rs:1-5", "src/main.rs:20-24"],
     &["compact", "build.log"],
