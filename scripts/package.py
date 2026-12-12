@@ -225,6 +225,11 @@ def package(platform, output):
                             "--", "--include-ignored"],
                            cwd=ROOT, check=True, timeout=180,
                            env={**os.environ, "RUNANVIL_TEST_EXE": str(unpacked / binary)})
+            subprocess.run(["cargo", "test", "--locked", "--test", "supervised_cli",
+                            "windows::packaged_backends_preserve_limits_quiet_mode_and_no_matches", "--",
+                            "--ignored", "--exact"],
+                           cwd=ROOT, check=True, timeout=180,
+                           env={**os.environ, "RUNANVIL_TEST_EXE": str(unpacked / binary)})
             tests.append("test-staged")
         for test in tests:
             subprocess.run(["node", ROOT / "scripts" / (test + ".mjs"), unpacked / binary],
