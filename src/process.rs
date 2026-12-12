@@ -215,13 +215,21 @@ pub(crate) fn execute_host_supervised(
     cwd: &Path,
     bundle_dir: Option<&Path>,
     fastsh_root: Option<&Path>,
+    file_limit: Option<(usize, bool)>,
 ) -> io::Result<u32> {
     validate_launch_paths(program, cwd, bundle_dir)?;
     #[cfg(all(windows, target_pointer_width = "64"))]
-    return platform::execute_host_supervised(program, args, cwd, bundle_dir, fastsh_root);
+    return platform::execute_host_supervised(
+        program,
+        args,
+        cwd,
+        bundle_dir,
+        fastsh_root,
+        file_limit,
+    );
     #[cfg(not(all(windows, target_pointer_width = "64")))]
     {
-        let _ = (args, fastsh_root);
+        let _ = (args, fastsh_root, file_limit);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "host-supervised execution requires 64-bit Windows",
@@ -545,6 +553,30 @@ mod tests {
 
     #[cfg(all(windows, target_pointer_width = "64"))]
     #[test]
+    fn hosted_paths_close_the_reader_without_losing_backend_errors() {
+        let result =
+            Fixture::new("hosted-paths").run(Duration::from_secs(5), 4096, &AtomicBool::new(false));
+        assert_eq!(result.termination, Termination::Exited);
+        assert_eq!(result.exit_code, Some(2), "{result:?}");
+        assert!(result.capture_complete);
+        assert!(result.stdout.ends_with(b"first\n"), "{result:?}");
+        assert_eq!(result.stderr, b"hosted traversal error");
+    }
+
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    #[test]
+    fn host_deadline_interrupts_a_partial_path_read() {
+        let fixture = Fixture::new("hosted-paths-sleep");
+        let result = fixture.run(Duration::from_millis(750), 4096, &AtomicBool::new(false));
+        assert_eq!(result.termination, Termination::TimedOut, "{result:?}");
+        assert!(fixture.0.join("started").is_file(), "{result:?}");
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("partial path"));
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(!fixture.0.join("should-not-finish").exists());
+    }
+
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    #[test]
     fn host_deadline_reclaims_supervised_backend() {
         let fixture = Fixture::new("hosted-sleep");
         let result = fixture.run(Duration::from_millis(750), 8192, &AtomicBool::new(false));
@@ -614,7 +646,7 @@ mod tests {
                 println!("parent finished");
             }
             #[cfg(all(windows, target_pointer_width = "64"))]
-            "hosted" | "hosted-sleep" => {
+            "hosted" | "hosted-sleep" | "hosted-paths" | "hosted-paths-sleep" => {
                 require_host_supervision().unwrap();
                 let argv =
                     ["--ignored", "--exact", HOSTED_BACKEND, "--nocapture"].map(OsString::from);
@@ -624,6 +656,7 @@ mod tests {
                     &std::env::current_dir().unwrap(),
                     None,
                     None,
+                    mode.starts_with("hosted-paths").then_some((1, false)),
                 )
                 .unwrap();
                 std::process::exit(code as i32);
@@ -654,7 +687,20 @@ mod tests {
             return;
         };
         require_host_supervision().unwrap();
-        if mode == "hosted-sleep" {
+        if mode == "hosted-paths" {
+            let mut out = io::stdout().lock();
+            out.write_all(b"first\0second\0").unwrap();
+            out.flush().unwrap();
+            // A reader that waits for EOF after reaching its limit will stall.
+            while out.write_all(&[0; 8192]).is_ok() {}
+            io::stderr().write_all(b"hosted traversal error").unwrap();
+            std::process::exit(2);
+        }
+        if mode == "hosted-sleep" || mode == "hosted-paths-sleep" {
+            if mode == "hosted-paths-sleep" {
+                io::stdout().write_all(b"partial path").unwrap();
+                io::stdout().flush().unwrap();
+            }
             fs::write("started", "").unwrap();
             std::thread::sleep(Duration::from_secs(3));
             fs::write("should-not-finish", "").unwrap();
