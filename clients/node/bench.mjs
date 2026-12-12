@@ -30,8 +30,7 @@ function cli({ argv, expected }) {
   assert.deepEqual(result.stdout, Buffer.from(expected));
 }
 
-async function check(client, { argv, expected }) {
-  const result = await client.execute({ argv }, { deadlineMs: 15_000 });
+function checkReceipt(result, expected) {
   assert.equal(result.exitCode, 0);
   assert.equal(result.termination, 'exited');
   assert.equal(result.captureComplete, true);
@@ -41,17 +40,49 @@ async function check(client, { argv, expected }) {
   assert.equal(result.stdout, expected);
 }
 
+async function check(client, { argv, expected }) {
+  checkReceipt(await client.execute({ argv }, { deadlineMs: 15_000 }), expected);
+}
+
+// Capacity check only. Never compare latency with another mode that did less work.
+async function burst(client) {
+  const inputs = Array.from({ length: 40 }, (_, i) => ({ argv: ['echo', 'item-' + i] }));
+  const direct = await Promise.allSettled(inputs.map(params => client.execute(params)));
+  const batch = await client.executeMany(inputs, { deadlineMs: 15_000 });
+  function verify(rows, accepted) {
+    assert.equal(rows.length, inputs.length);
+    for (const [i, row] of rows.entries()) {
+      if (i < accepted) checkReceipt(row.value, 'item-' + i + '\n');
+      else {
+        assert.equal(row.reason.code, 'queue_full');
+        assert.equal(row.reason.sent, false);
+      }
+    }
+    return { completed: accepted, queueFull: rows.length - accepted };
+  }
+  return { requests: inputs.length, concurrency: 4, maxQueue: 0,
+    direct: verify(direct, 4), executeMany: verify(batch, inputs.length) };
+}
+
 try {
   fs.writeFileSync(path.join(root, 'short.txt'), tasks[1].expected);
   fs.writeFileSync(path.join(root, 'log.txt'), log);
   fs.writeFileSync(path.join(root, 'sample.json'), '{"name":"fixture"}\n');
   const start = performance.now();
-  await using client = await openRunAnvil({ executable, root });
+  await using client = await openRunAnvil({ executable, root, maxQueue: 0 });
   const startupMs = elapsed(start);
   const modes = {
     cli: () => tasks.forEach(cli),
     stdio: async () => { for (const task of tasks) await check(client, task); },
     concurrent: () => Promise.all(tasks.map(task => check(client, task))),
+    executeMany: async () => {
+      const rows = await client.executeMany(tasks.map(({ argv }) => ({ argv })), { deadlineMs: 15_000 });
+      assert.equal(rows.length, tasks.length);
+      for (const [i, row] of rows.entries()) {
+        if (row.status === 'rejected') throw row.reason;
+        checkReceipt(row.value, tasks[i].expected);
+      }
+    },
   };
   const samples = Object.fromEntries(Object.keys(modes).map(key => [key, []]));
   const keys = Object.keys(modes);
@@ -63,6 +94,7 @@ try {
     }
     keys.push(keys.shift());
   }
+  const capacity = await burst(client);
   const closeStart = performance.now();
   assert.deepEqual(await client.close(), { code: 0, signal: null, forced: false });
   const closeMs = elapsed(closeStart);
@@ -72,7 +104,7 @@ try {
     runtime: client.serverInfo.version, sha256: digest(executable),
     manifestSha256: digest(path.join(path.dirname(executable), 'components', 'manifest.json')),
     platform: process.platform, arch: process.arch, os: os.release(), node: process.version,
-    logBytes: Buffer.byteLength(log), rounds, startupMs, closeMs, p50Ms, samples,
+    logBytes: Buffer.byteLength(log), rounds, startupMs, closeMs, p50Ms, capacity, samples,
   }, null, 2));
 } finally {
   for (const file of ['short.txt', 'log.txt', 'sample.json']) fs.rmSync(path.join(root, file), { force: true });
