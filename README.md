@@ -1,26 +1,39 @@
 # RunAnvil
 
-RunAnvil 聚合 Windows Coreutils 和 fastsh 的命令，面向本机用户、脚本与 Agent。一个入口提供原样 argv、有限的 POSIX 脚本、机器能力查询和本地 stdio。当前首版独立验证目标为 Windows x64。
+把文件搜索、文本处理和常用命令放进一个可搬运的目录。给脚本提供字面 argv 和明确的退出码，给 Agent 提供带输出上限、取消和能力探测的 JSON-RPC / MCP 接口。
 
-```powershell
-cargo build --release --locked
-.\target\release\runanvil.exe capabilities
-.\target\release\runanvil.exe exec -- echo "hello RunAnvil"
+## 开始使用
+
+从 [Releases](https://github.com/xjfyt/RunAnvil/releases) 下载对应平台的归档，校验同一版本的 `SHA256SUMS` 后解压。保留 `components` 子目录。Windows 使用 `.\runanvil.exe`，Linux 和 macOS 使用 `./runanvil`。以下例子假设已把解压目录加入命令搜索路径。
+
+```sh
+runanvil capabilities
+runanvil exec -- ripgrep --files -g '*.rs' src
+runanvil exec -- ripgrep --no-config --json 'fn main' src
+runanvil exec --json --max-output-bytes 4096 -- head -n 40 README.md
+runanvil exec -- jq -r '.name' package.json
 ```
 
-安装组件后可运行下列命令。详细的本机构建、固化资产和测试方法见[组件来源与分发](docs/03-组件来源与分发.md)。
+| 平台 | 随包工具 | 其他能力 |
+| --- | --- | --- |
+| Windows x64 / ARM64 | Microsoft Coreutils、fastsh、ripgrep | 89 个命令名和 `[`，支持 `run` 脚本、`slice`、`outline`、`compact`、Windows Job 托管 |
+| Linux、macOS 的 x64 / ARM64 | ripgrep、fd、jq | 直接调用固定系统目录中可用的注册工具。BSD 与 GNU 参数存在差异，支持字面 argv |
 
-```powershell
-runanvil exec -- find . -name '*.txt' -printf '%f\n'
-runanvil run -- "grep ERROR notes.txt | wc -l"
+跨平台需要原版搜索参数时用 `ripgrep`。Windows 的 `rg` 走 fastsh 子集，可用 `--counts`，不支持原版 JSON 事件。各平台可用性见 `capabilities` 的 `registry.commands`、`available`、`backend`、`nativeFastPath`。
+
+## Agent 接入
+
+```sh
+runanvil serve mcp
+runanvil --root . serve stdio --allow-execution
 ```
 
-- `exec` 进 Coreutils 或 fastsh 的明确注册路由。纯文本 `echo`、无参数 `true`/`false` 可在进程内执行。
-- `run` 调用固定版本 fastsh 的 POSIX 子集。复合命令按该方言解释。
-- `serve stdio` 面向宿主。`serve mcp` 面向通用 Agent。机器接口默认只供发现。启用执行需经信任的本地客户端显式启动并指定根目录。
+默认只允许发现。需要执行的本地客户端显式指定根目录和 `--allow-execution`。原生 stdio 每行一个 JSON 对象，按 ID 读取响应，可发送以下请求。
 
-Windows 宿主可使用 `exec --host-supervised` 将执行接入已有 Job 和输出流。这个入口供 MiWork 等宿主使用。普通本地脚本继续用 `exec` 或 `run`。
+```json
+{"jsonrpc":"2.0","id":1,"method":"execute","params":{"argv":["ripgrep","-n","TODO","src"],"outputFormat":"compact","maxOutputBytes":4096}}
+```
 
-执行使用当前账户的权限。根目录约束工作目录与 fastsh 自身的内建操作，OS 文件和外部进程隔离由宿主提供。
+**执行具有当前账户的权限。** 根目录用于校验工作目录，并传给 fastsh 的内建操作。外部程序仍可访问其他路径或创建进程。仅把执行接口提供给受信任的客户端，按需在宿主侧提供审批和操作系统隔离。
 
-[文档中心](docs/README.md) · [v1 命令和协议](docs/02-接口合同.md) · [实施计划](docs/04-实施计划.md)
+[文档中心](docs/README.md) · [命令矩阵](docs/06-命令矩阵.md) · [接口合同](docs/02-接口合同.md) · [构建与分发](docs/03-组件来源与分发.md) · [性能实测](docs/05-测试与性能.md)

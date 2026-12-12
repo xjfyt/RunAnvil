@@ -2,7 +2,9 @@ stages: [check]
 
 windows-x64-check:
   stage: check
-  tags: [miwork-core-windows-x64]
+  rules:
+    - if: '$RUNANVIL_WINDOWS_RUNNER'
+  tags: ["$RUNANVIL_WINDOWS_RUNNER"]
   timeout: 20m
   variables:
     CARGO_BUILD_JOBS: "4"
