@@ -3,6 +3,9 @@ import childProcess from 'node:child_process';
 import { isAbsolute } from 'node:path';
 
 const MAX_REQUEST = 64 * 1024;
+const MAX_BATCH = 64;
+const DEFAULT_OUTPUT = 64 * 1024;
+const MAX_BATCH_OUTPUT = 2 * MAX_BATCH * DEFAULT_OUTPUT;
 // Both streams may contain 1 MiB of JSON-escaped control characters and Base64.
 const MAX_REPLY = 16 * 1024 * 1024;
 const GRACE_MS = 3_000;
@@ -160,17 +163,21 @@ export async function openRunAnvil({
     if (signal?.aborted) throw new RunAnvilError('aborted', 'request aborted');
   }
 
-  function request(method, params, deadlineMs, signal) {
+  function encode(method, params) {
+    const frame = JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params });
+    if (Buffer.byteLength(frame) > maxBytes) throw new RunAnvilError('frame_too_large', 'request exceeds frame limit');
+    return { id, format: params.outputFormat, frame: frame + '\n' };
+  }
+
+  function request(method, params, deadlineMs, signal, prepared) {
     checkSession(signal);
     const queued = method === 'execute' || method === 'capabilities';
     if (queued && (blocked || pending.size >= concurrency) && waiting.length >= maxQueue) {
       throw new RunAnvilError('queue_full', 'client queue is full');
     }
-    const frame = JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params });
-    if (Buffer.byteLength(frame) > maxBytes) throw new RunAnvilError('frame_too_large', 'request exceeds frame limit');
     const job = {
-      ...Promise.withResolvers(), method, id, signal, format: params.outputFormat,
-      frame: frame + '\n', expires: performance.now() + deadlineMs,
+      ...Promise.withResolvers(), ...(prepared ?? encode(method, params)),
+      method, signal, expires: performance.now() + deadlineMs,
     };
     function cancel(code) {
       if (!queued) {
@@ -267,8 +274,7 @@ export async function openRunAnvil({
     throw error;
   }
 
-  async function execute(params, { signal, deadlineMs } = {}) {
-    if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('expected AbortSignal');
+  function prepare(params) {
     if (!params || Object.keys(params).some(key => !FIELDS.has(key))) throw new TypeError('invalid execute parameters');
     const options = { outputFormat: 'compact', ...params };
     if ((options.script === undefined) === (options.argv === undefined)) throw new TypeError('pass argv or script');
@@ -284,9 +290,53 @@ export async function openRunAnvil({
     if (options.maxOutputBytes !== undefined) integer(options.maxOutputBytes, 0, 1_048_576, 'maxOutputBytes');
     if (!['compact', 'full'].includes(options.outputFormat)) throw new TypeError('invalid output format');
     const budget = integer(options.timeoutMs ?? 60_000, 1, 300_000, 'timeoutMs');
+    return { options, budget };
+  }
+
+  async function execute(params, { signal, deadlineMs } = {}) {
+    if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('expected AbortSignal');
+    const { options, budget } = prepare(params);
     const deadline = integer(deadlineMs ?? budget + 5_000, 1, 600_000, 'deadlineMs');
     return request('execute', options, deadline, signal);
   }
+
+  // Independent work only. Reserve IDs and freeze each wire frame before the first
+  // write, so later mutations or local validation errors cannot split a batch.
+  async function executeMany(requests, { signal, deadlineMs, concurrency: width = concurrency } = {}) {
+    if (!Array.isArray(requests)) throw new TypeError('expected an array of requests');
+    if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('expected AbortSignal');
+    const count = integer(requests.length, 0, MAX_BATCH, 'batch size');
+    const workers = Math.min(count, concurrency, integer(width, 1, 4, 'concurrency'));
+    const expires = deadlineMs === undefined ? null : performance.now() + integer(deadlineMs, 1, 600_000, 'deadlineMs');
+    let output = 0;
+    const jobs = Array.from({ length: count }, (_, index) => {
+      const { options, budget } = prepare(requests[index]);
+      options.maxOutputBytes ??= DEFAULT_OUTPUT;
+      output += 2 * options.maxOutputBytes;
+      if (output > MAX_BATCH_OUTPUT) throw new RangeError('batch output budget exceeds 8 MiB');
+      return { prepared: encode('execute', options), budget };
+    });
+    let next = 0, expired = false;
+    const results = new Array(count);
+    async function worker() {
+      while (next < count) {
+        const index = next++;
+        const { prepared, budget } = jobs[index];
+        try {
+          const remaining = expires === null ? budget + 5_000 : expires - performance.now();
+          if (expired || remaining <= 0) throw new RunAnvilError('deadline_exceeded', 'batch deadline exceeded');
+          const value = await request('execute', null, remaining, signal, prepared);
+          results[index] = { status: 'fulfilled', value };
+        } catch (reason) {
+          if (expires !== null && reason.code === 'deadline_exceeded') expired = true;
+          results[index] = { status: 'rejected', reason };
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: workers }, worker));
+    return results;
+  }
+
   async function agentCapabilities({ signal, deadlineMs = 10_000 } = {}) {
     if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('expected AbortSignal');
     integer(deadlineMs, 1, 600_000, 'deadlineMs');
@@ -298,6 +348,6 @@ export async function openRunAnvil({
   }
   return {
     pid: proc.pid, serverInfo: init.serverInfo, capabilities: init.capabilities,
-    agentCapabilities, execute, close, closed: closed.promise, [Symbol.asyncDispose]: close,
+    agentCapabilities, execute, executeMany, close, closed: closed.promise, [Symbol.asyncDispose]: close,
   };
 }

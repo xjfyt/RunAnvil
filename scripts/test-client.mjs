@@ -105,6 +105,51 @@ async function tests(open, executable, root) {
     assert.equal((await client.execute(echo('still alive'))).stdout, 'still alive\n');
     assert.equal(client.pid, pid);
   });
+  await scenario('ordered batches refill a zero-queue session and keep every receipt', async () => {
+    await using client = await connect({ agent: true, concurrency: 2, maxQueue: 0 });
+    const inputs = Array.from({ length: 40 }, (_, i) => echo('item-' + i));
+    const pending = client.executeMany(inputs, { concurrency: 4 });
+    inputs.at(-1).argv[1] = 'late mutation';
+    const rows = await pending;
+    assert.equal(rows.length, 40);
+    for (const [index, row] of rows.entries()) {
+      assert.equal(row.status, 'fulfilled');
+      assert.equal(row.value.stdout, 'item-' + index + '\n');
+    }
+    const mixed = await client.executeMany([
+      { argv: ['false'] }, { argv: ['__bad__'] }, { ...slow, timeoutMs: 120 },
+      { ...echo('ok'), outputFormat: 'full' },
+    ]);
+    assert.equal(mixed[0].value.exitCode, 1);
+    assert.equal(mixed[1].status, 'rejected');
+    assert.equal(mixed[1].reason.code, 'rpc_error');
+    assert.equal(mixed[1].reason.sent, true);
+    assert.equal(mixed[2].value.termination, 'timedOut');
+    assert.equal(mixed[3].value.stdoutText, 'ok\n');
+    const busy = [client.execute(echo('busy')), client.execute(echo('busy'))];
+    const [refused] = await client.executeMany([echo('cannot queue')]);
+    assert.equal(refused.reason.code, 'queue_full');
+    assert.equal(refused.reason.sent, false);
+    await Promise.all(busy);
+  });
+  await scenario('batch cancellation, deadlines and close distinguish dispatched from unsent', async () => {
+    await using client = await connect({ concurrency: 1, maxQueue: 1 });
+    for (const code of ['aborted', 'deadline_exceeded', 'closed']) {
+      const controller = new AbortController();
+      const pending = client.executeMany([slow, echo('later'), echo('last')], {
+        signal: controller.signal, deadlineMs: code === 'deadline_exceeded' ? 80 : 5000,
+      });
+      if (code === 'aborted') controller.abort();
+      if (code === 'closed') await client.close();
+      const rows = await pending;
+      assert.deepEqual(rows.map(r => [r.status, r.reason.code, r.reason.sent]),
+        [true, false, false].map(sent => ['rejected', code, sent]));
+      if (code !== 'closed') assert.equal((await client.execute(echo('reused'))).stdout, 'reused\n');
+    }
+    const late = await client.executeMany([echo('late')]);
+    assert.equal(late[0].reason.code, 'closed');
+    assert.equal(late[0].reason.sent, false);
+  });
   await scenario('UTF-8, raw bytes, truncation and large fragmented replies', async () => {
     await using client = await connect();
     fs.writeFileSync(path.join(root, '样本.txt'), '中文数据\n');
@@ -199,6 +244,38 @@ async function tests(open, executable, root) {
       await using client = await connect();
       const results = await Promise.all(['一', '二'].map(text => client.execute(echo(text))));
       assert.deepEqual(results.map(r => r.stdout), ['一', '二']);
+    }));
+  await scenario('batch preflight is local and all-or-nothing, including permissions and bytes', () =>
+    peer('reverse', async spawns => {
+      await using client = await connect();
+      const write = mock.method(spawns[0].stdin, 'write');
+      try {
+        assert.deepEqual(await client.executeMany([]), []);
+        const first = echo('first');
+        await assert.rejects(client.executeMany([first, { script: 'echo blocked' }]), { code: 'scripts_disabled', sent: false });
+        await assert.rejects(client.executeMany([first, echo('x'.repeat(65536))]), { code: 'frame_too_large', sent: false });
+        await assert.rejects(client.executeMany([first, { argv: [1] }]), TypeError);
+        await assert.rejects(client.executeMany([first, , first]), TypeError);
+        await assert.rejects(client.executeMany(Array(65).fill(first)), RangeError);
+        await assert.rejects(client.executeMany(Array(5).fill({ ...first, maxOutputBytes: 1048576 })), RangeError);
+        await assert.rejects(client.executeMany([first], { deadlineMs: 0 }), RangeError);
+        await assert.rejects(client.executeMany([first], { concurrency: 5 }), RangeError);
+        const skipped = await client.executeMany([first], { signal: AbortSignal.abort() });
+        assert.equal(skipped[0].reason.code, 'aborted');
+        assert.equal(skipped[0].reason.sent, false);
+        assert.equal(write.mock.callCount(), 0);
+        const rows = await client.executeMany([echo('一'), echo('二')]);
+        assert.deepEqual(rows.map(r => r.value.stdout), ['一', '二']);
+        assert.equal(write.mock.callCount(), 2);
+      } finally {
+        write.mock.restore();
+      }
+    }));
+  await scenario('disconnect during batch preserves partial state without replay', () =>
+    peer('eof', async () => {
+      await using client = await connect();
+      const rows = await client.executeMany([echo('sent'), echo('never')], { concurrency: 1 });
+      assert.deepEqual(rows.map(r => [r.reason.code, r.reason.sent]), [['disconnected', true], ['closed', false]]);
     }));
   await scenario('older server ignores agent at startup and answers discovery on demand', () =>
     peer('legacy-agent', async () => {
