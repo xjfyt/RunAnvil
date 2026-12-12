@@ -143,7 +143,7 @@ def stage(platform, dest):
     shutil.copytree(ROOT / "docs", dest / "docs", ignore=shutil.ignore_patterns(".*"))
     clients = Path("clients/node")
     (dest / clients).mkdir(parents=True)
-    for script in ["runanvil.mjs", "example.mjs", "bench.mjs"]:
+    for script in ["runanvil.mjs", "example.mjs", "bench.mjs", "git-status.mjs"]:
         shutil.copyfile(ROOT / clients / script, dest / clients / script)
     adapter = Path("integrations/omnidiff")
     (dest / adapter).mkdir(parents=True)
@@ -214,8 +214,13 @@ def package(platform, output):
                 raise ValueError(f"round-trip mismatch: {p.name}")
         subprocess.run(["node", ROOT / "scripts/test-client.mjs", unpacked / binary, "--packaged"],
                        cwd=ROOT, check=True, timeout=180)
-        tests = ["test-package", "test-protocol", "test-workspace"]
+        tests = ["test-package", "test-protocol", "test-workspace", "test-git-status"]
         if windows:
+            # Only the extracted distribution provides a verified ripgrep next to the CLI.
+            subprocess.run(["cargo", "test", "--locked", "--test", "host_supervision_cli",
+                            "--", "--include-ignored"],
+                           cwd=ROOT, check=True, timeout=180,
+                           env={**os.environ, "RUNANVIL_TEST_EXE": str(unpacked / binary)})
             tests.append("test-staged")
         for test in tests:
             subprocess.run(["node", ROOT / "scripts" / (test + ".mjs"), unpacked / binary],
