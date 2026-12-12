@@ -22,6 +22,55 @@ def inventory(root):
     return files
 
 
+def check_commands(program):
+    """Check the extracted runtime without relying on a host Coreutils install."""
+    with tempfile.TemporaryDirectory(prefix="runanvil smoke ") as tmp:
+        root = Path(tmp).resolve()
+        for name, text in [
+            ("before.txt", "one\ntwo\nthree\n"),
+            ("after.txt", "one\nother\nthree\n"),
+            ("发票 示例.py", "def issue_invoice(entry, tax):\n    return entry + tax\n"),
+            ("events.log", "ok\nok\nok\nfatal error\n"),
+            ("sample.json", '{"text":"中文"}\n'),
+        ]:
+            (root / name).write_bytes(text.encode())
+
+        def probe(argv, status=0, meaning=None):
+            result = subprocess.run([program, "--root", root, "exec", "--json", "--", *argv],
+                                    capture_output=True, timeout=15)
+            receipt = json.loads(result.stdout)
+            if (result.returncode != status or receipt["exitCode"] != status
+                    or receipt.get("exitMeaning") != meaning or receipt["termination"] != "exited"
+                    or not receipt["captureComplete"] or receipt["stdoutTruncated"]
+                    or bool(receipt["stderrText"]) != (status == 2)):
+                raise ValueError(f"unexpected runtime result for {argv}: {receipt}")
+            return receipt["stdoutText"].strip()
+
+        for command in [["files", "--ext", "py", "--limit", "1", "."], ["fd", "--glob", "*.py", "."]]:
+            if Path(probe(command)).name != "发票 示例.py":
+                raise ValueError(f"wrong file from {command[0]}")
+        if "1: def issue_invoice(entry, tax)" not in probe(["outline", "--symbols", "--contains", "invoice", "发票 示例.py"]):
+            raise ValueError("symbol name or line number mismatch")
+        lines = probe(["slice", "--batch", "-C", "0", "before.txt:2", "after.txt:2", "before.txt:2"])
+        if [line for line in lines.splitlines() if line.startswith("2:")] != ["2: two", "2: other", "2: two"]:
+            raise ValueError("slice order or duplicate segment mismatch")
+        compact = probe(["compact", "events.log"]).splitlines()
+        if compact.count("ok") != 1 or compact[-1] != "fatal error":
+            raise ValueError("log compaction mismatch")
+        if probe(["ripgrep", "--no-config", "-n", "fatal", "events.log"]) != "4:fatal error":
+            raise ValueError("search line number mismatch")
+        if probe(["jq", "-r", ".text", "sample.json"]) != "中文":
+            raise ValueError("UTF-8 JSON mismatch")
+        if probe(["diff", "--smart", "before.txt", "before.txt"]):
+            raise ValueError("unexpected difference")
+        if '2:1 "two" -> 2:1 "other"' not in probe(["diff", "--smart", "before.txt", "after.txt"], 1, "different"):
+            raise ValueError("wrong change location")
+        if probe(["files", "--quiet", "--ext", "absent", "."], 1, "noMatch"):
+            raise ValueError("unexpected quiet output")
+        probe(["diff", "--smart", "before.txt", "missing.txt"], 2)
+        print("PASS 11 extracted host runtime commands")
+
+
 def check_runtime(folder, platform, binary):
     program = folder / binary
     caps = json.loads(subprocess.check_output([program, "capabilities"], timeout=15))
@@ -39,6 +88,7 @@ def check_runtime(folder, platform, binary):
                                       "--no-ignore", "--max-depth", "1", "--ext", "json", "."], timeout=15)
     if b"sources.json" not in output:
         raise ValueError("runtime file listing failed")
+    check_commands(program)
     if windows:
         with tempfile.TemporaryDirectory(prefix="runanvil text ") as tmp:
             (Path(tmp) / "input.txt").write_bytes(b"foo red\nfoo blue\n")

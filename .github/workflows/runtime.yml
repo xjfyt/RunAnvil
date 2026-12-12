@@ -8,7 +8,7 @@ on:
       target:
         description: Native target to test and package (manual builds only upload artifacts)
         type: choice
-        default: windows-x86_64
+        default: all
         options: [all, linux-x86_64, linux-aarch64, windows-x86_64, windows-aarch64, macos-x86_64, macos-aarch64]
 
 permissions:
@@ -20,23 +20,17 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - run: python3 scripts/test-release.py
+      - run: python3 scripts/test-compat.py
       - id: plan
         env:
-          TARGET: ${{ inputs.target || 'windows-x86_64' }}
-        run: |
-          cd scripts
-          python3 - <<'PY'
-          import json, os
-          from release import VERSION, matrix
-          if os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF_NAME"] != "runtime-v" + VERSION:
-              raise ValueError("runtime tag must match Cargo.toml")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as out:
-              print("matrix=" + json.dumps(matrix(os.environ["TARGET"])), file=out)
-          PY
+          BUILD_TARGET: ${{ inputs.target }}
+        run: python3 scripts/release.py --runtime
 
   native:
     name: Host runtime 7z ${{ matrix.platform }}
@@ -90,19 +84,26 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: runtime-windows-x86_64
-          path: dist
-      - name: Verify and publish the Windows x64 runtime
+          pattern: runtime-*
+          merge-multiple: true
+          path: dist/runtime
+      - run: python3 scripts/release.py --runtime --verify dist/runtime
+      - name: Publish all six verified host archives
         env:
           GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ needs.select.outputs.prerelease }}
         run: |
           set -euo pipefail
-          cd dist
-          archive="runanvil-runtime-${GITHUB_REF_NAME#runtime-v}-windows-x86_64.7z"
-          sha256sum -c "$archive.sha256"
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-            --title "RunAnvil $GITHUB_REF_NAME" \
-            --notes "Unsigned Windows x64 runtime for hosts with their own Coreutils. Verify the SHA-256 before extraction." \
-            "$archive" "$archive.sha256"
+          cd dist/runtime
+          sha256sum -c SHA256SUMS
+          flags=(--latest)
+          if [[ "$PRERELEASE" == true ]]; then flags=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" \
+            --title "RunAnvil ${GITHUB_REF_NAME#runtime-v} · Host runtime" \
+            --notes "Unsigned 7z archives for Windows, macOS and Linux on x64 and ARM64. Verify SHA256SUMS before extraction. Windows hosts supply Coreutils separately. This runtime omits optional extras and client libraries." \
+            *.7z *.7z.sha256 SHA256SUMS
