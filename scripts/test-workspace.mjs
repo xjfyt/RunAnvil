@@ -72,6 +72,9 @@ try {
   }
 
   const limitedFiles = ['files', '--ext', 'rs', '--sort', 'path', '--limit'];
+  const unordered = run(['files', '--ext', 'rs', '--limit', '1']);
+  assert.ok(['a.rs\n', 'src/中文 文件.rs\n'].includes(unordered.stdoutText));
+  assert.equal(unordered.filesHasMore, true);
   const first = run([...limitedFiles, '1']);
   assert.equal(first.stdoutText, 'a.rs\n');
   assert.equal(first.filesHasMore, true);
