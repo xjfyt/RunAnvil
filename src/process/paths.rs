@@ -66,9 +66,101 @@ impl PathCapture {
     }
 }
 
+// The raw Windows host protocol has no "more" metadata. Stop at the Nth
+// delimiter without requesting another record or buffering the entire result.
+#[cfg(any(test, all(windows, target_pointer_width = "64")))]
+pub(super) fn forward(
+    mut input: impl std::io::BufRead,
+    mut output: impl std::io::Write,
+    (count, null): (usize, bool),
+) -> std::io::Result<()> {
+    use std::io::{self, BufRead, Read};
+    const MAX_PATH_BYTES: usize = 128 * 1024;
+    let mut path = Vec::new();
+    for _ in 0..count {
+        path.clear();
+        let size = input
+            .by_ref()
+            .take((MAX_PATH_BYTES + 1) as u64)
+            .read_until(0, &mut path)?;
+        if size == 0 {
+            break;
+        }
+        if path.last() != Some(&0) {
+            return Err(if size > MAX_PATH_BYTES {
+                io::Error::new(io::ErrorKind::InvalidData, "file path exceeds 128 KiB")
+            } else {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete file path")
+            });
+        }
+        if size == 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty file path",
+            ));
+        }
+        if !null {
+            path[size - 1] = b'\n';
+        }
+        output.write_all(&path)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosted_paths_forward_only_the_requested_complete_records() {
+        let input = b"a\nb\0c\xff\0third\0";
+        for width in 1..=input.len() {
+            for null in [false, true] {
+                let mut reader = std::io::BufReader::with_capacity(width, &input[..]);
+                let mut out = Vec::new();
+                forward(&mut reader, &mut out, (2, null)).unwrap();
+                assert_eq!(
+                    out,
+                    if null {
+                        b"a\nb\0c\xff\0"
+                    } else {
+                        b"a\nb\nc\xff\n"
+                    }
+                );
+                assert_eq!(
+                    std::io::BufRead::read_until(&mut reader, 0, &mut Vec::new()).unwrap(),
+                    6
+                );
+            }
+        }
+        let mut short = Vec::new();
+        forward(&b"path\0"[..], &mut short, (2, false)).unwrap();
+        assert_eq!(short, b"path\n");
+    }
+
+    #[test]
+    fn hosted_paths_bound_each_record_without_forwarding_a_fragment() {
+        use std::io::ErrorKind;
+        let mut out = Vec::new();
+        let err = forward(&b"safe\0unfinished"[..], &mut out, (2, false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        assert_eq!(out, b"safe\n");
+        let mut path = vec![b'x'; 128 * 1024];
+        path.push(0);
+        out.clear();
+        forward(&path[..], &mut out, (1, true)).unwrap();
+        assert_eq!(out, path);
+        path.insert(0, b'x');
+        for input in [&path[..], b"\0"] {
+            out.clear();
+            let err = forward(input, &mut out, (1, false)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert!(out.is_empty());
+        }
+        let mut full = [0; 0];
+        let err = forward(&b"path\0"[..], &mut full[..], (1, true)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WriteZero);
+    }
 
     #[test]
     fn paths_are_independent_of_pipe_chunk_size_and_utf8() {

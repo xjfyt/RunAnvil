@@ -124,6 +124,7 @@ pub(super) fn execute_host_supervised(
     cwd: &Path,
     bundle_dir: Option<&Path>,
     fastsh_root: Option<&Path>,
+    file_limit: Option<(usize, bool)>,
 ) -> io::Result<u32> {
     let stdin = stdin_handle(false)?;
     let stdout = duplicate_std_handle(STD_OUTPUT_HANDLE)?
@@ -131,22 +132,45 @@ pub(super) fn execute_host_supervised(
     let stderr = duplicate_std_handle(STD_ERROR_HANDLE)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "host stderr is unavailable"))?;
     let environment = environment_block(bundle_dir, fastsh_root)?;
-    let (process, primary) =
-        spawn_suspended(program, args, cwd, &environment, [&stdin, &stdout, &stderr])?;
+    // All ordinary commands inherit the host handles directly. A limited
+    // listing alone needs a reader to forward complete path records.
+    let relay = file_limit
+        .map(|limit| Pipe::new().map(|(reader, writer)| (reader, writer, limit)))
+        .transpose()?;
+    let child_stdout = relay.as_ref().map_or(&stdout, |(_, writer, _)| writer);
+    let (process, primary) = spawn_suspended(
+        program,
+        args,
+        cwd,
+        &environment,
+        [&stdin, child_stdout, &stderr],
+    )?;
     let start = in_job(process.as_raw_handle()).and_then(|assigned| {
         require_job_membership(assigned, "backend did not inherit a Windows Job")?;
         resume(&primary)
     });
     if let Err(error) = start {
         // A rejected child is still suspended and may not belong to the host's job.
-        unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+        if unsafe { TerminateProcess(process.as_raw_handle(), 1) } != 0 {
+            unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) };
+        }
         return Err(error);
     }
-    drop((primary, stdin, stdout, stderr));
-    // The host owns the process tree, pipes, and all execution deadlines.
+    drop((primary, stdin, stderr));
+    let forwarded = if let Some((reader, writer, limit)) = relay {
+        // Close our copy before reading so a short listing can reach EOF.
+        drop(writer);
+        paths::forward(io::BufReader::new(reader), File::from(stdout), limit)
+    } else {
+        drop(stdout);
+        Ok(())
+    };
+    // The reader has closed on success, limit or error. Always reap the
+    // backend, keeping the host Job in charge of cancellation and deadlines.
     if unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
         return Err(io::Error::last_os_error());
     }
+    forwarded?;
     exit_code(&process)
 }
 
@@ -244,6 +268,23 @@ impl Drop for Child {
 
 pub(super) struct Pipe(File);
 
+fn pipe_closed(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF | ERROR_NO_DATA)
+    )
+}
+
+#[cfg(target_pointer_width = "64")]
+impl Read for Pipe {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self.0.read(buffer) {
+            Err(error) if pipe_closed(&error) => Ok(0),
+            result => result,
+        }
+    }
+}
+
 impl Pipe {
     fn new() -> io::Result<(Self, OwnedHandle)> {
         let mut read = null_mut();
@@ -276,10 +317,7 @@ impl Pipe {
         } == 0
         {
             let error = io::Error::last_os_error();
-            return if matches!(
-                error.raw_os_error().map(|code| code as u32),
-                Some(ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF | ERROR_NO_DATA)
-            ) {
+            return if pipe_closed(&error) {
                 Ok(Some(0))
             } else {
                 Err(error)

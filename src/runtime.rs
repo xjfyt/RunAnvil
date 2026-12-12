@@ -404,15 +404,17 @@ impl Runtime {
         check_host(self.root.as_deref())?;
         let cwd = self.resolve_cwd(requested_cwd)?;
         let result = match Self::plan_args(argv)? {
-            Plan::LimitedFiles { .. } => {
-                return Err(RuntimeError::new(
-                    "invalid_invocation",
-                    "files --limit requires captured execution without --host-supervised",
-                ));
-            }
+            Plan::LimitedFiles { args, count, null } => process::execute_host_supervised(
+                self.executable(ComponentId::Ripgrep)?,
+                &args,
+                &cwd,
+                None,
+                None,
+                Some((count, null)),
+            ),
             Plan::Worker { command, args } => {
                 let (program, args) = self.worker_args(command, args)?;
-                process::execute_host_supervised(&program, &args, &cwd, None, None)
+                process::execute_host_supervised(&program, &args, &cwd, None, None, None)
             }
             Plan::Native { command, args } => {
                 let output =
@@ -447,6 +449,7 @@ impl Runtime {
                     &cwd,
                     bundle_dir.as_deref(),
                     fastsh_root,
+                    None,
                 )
             }
         };
