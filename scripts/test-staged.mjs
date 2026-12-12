@@ -99,6 +99,9 @@ function checkReceipt(stdout, expected, label) {
     assert.ok(receipt.stdoutText?.includes(expected.stdoutContains),
       'stdout missing expected fragment: ' + receipt.stdoutText);
   }
+  if (Object.hasOwn(expected, 'stdoutPattern')) {
+    assert.match(receipt.stdoutText, new RegExp(expected.stdoutPattern));
+  }
   if (Object.hasOwn(expected, 'stderrContains')) {
     assert.ok(receipt.stderrText?.includes(expected.stderrContains),
       'stderr missing expected fragment: ' + receipt.stderrText);
@@ -107,10 +110,13 @@ function checkReceipt(stdout, expected, label) {
   }
 }
 
-async function checkVector(exe, components, baseDirectory, fixtures, vector) {
+async function checkVector(exe, components, baseDirectory, fixtures, vector, aliases) {
   const root = fixturePath(baseDirectory, vector.id);
   await fs.mkdir(root);
   await writeFixture(root, fixtures);
+  for (const dir of vector.emptyDirectories ?? []) {
+    await fs.mkdir(fixturePath(root, dir));
+  }
 
   const args = ['--components', components, '--root', root, vector.argv ? 'exec' : 'run', '--json'];
   const input = Object.hasOwn(vector, 'stdin') ? bufferFor(vector.stdin) : undefined;
@@ -121,7 +127,8 @@ async function checkVector(exe, components, baseDirectory, fixtures, vector) {
   args.push('--', ...(vector.argv ?? [vector.script]));
 
   const child = invoke(exe, args, root, vector.id, input);
-  const expected = vector.expected;
+  const expected = vector.requiresAlias && !aliases.includes(vector.requiresAlias)
+    ? vector.expectedWithoutAlias : vector.expected;
   assert.equal(child.status, expected.cliExit,
     ('CLI exit status. stderr=' + tryDecode(child.stderr) + ', stdout=' + tryDecode(child.stdout))
       .slice(0, 1400));
@@ -134,7 +141,45 @@ async function checkVector(exe, components, baseDirectory, fixtures, vector) {
     checkReceipt(child.stdout, expected, vector.id);
   }
 
-  await checkFiles(root, { ...fixtures, ...expected.files });
+  const files = { ...fixtures, ...expected.files };
+  for (const [name, data] of Object.entries(files)) {
+    if (data === null) delete files[name];
+  }
+  await checkFiles(root, files);
+  for (const [name, exists] of Object.entries(expected.directories ?? {})) {
+    const resolved = fixturePath(root, name);
+    if (exists) assert.ok((await fs.stat(resolved)).isDirectory());
+    else await assert.rejects(fs.stat(resolved), { code: 'ENOENT' });
+  }
+  for (const [link, original] of Object.entries(expected.hardLinks ?? {})) {
+    const file = await fs.stat(fixturePath(root, original), { bigint: true });
+    const alias = await fs.stat(fixturePath(root, link), { bigint: true });
+    assert.equal(alias.dev, file.dev);
+    assert.equal(alias.ino, file.ino);
+    assert.ok(file.nlink > 1n);
+  }
+}
+
+function checkRegistry(caps, components, root, cases) {
+  const { commands, aliases } = caps.registry;
+  const names = commands.map(command => command.name);
+  assert.equal(new Set(names).size, names.length, 'duplicate registered command');
+  assert.ok(aliases.some(alias => alias.name === '[' && alias.command === 'test'
+    && alias.requiresClosingBracket));
+  const listed = invoke(path.join(components, 'coreutils.exe'), ['--list'], root, 'coreutils');
+  assert.equal(listed.status, 0, tryDecode(listed.stderr));
+  const selectors = tryDecode(listed.stdout).trim().split(/\r?\n/);
+  const registered = commands.filter(command => command.backend === 'coreutils')
+    .map(command => command.name);
+  // The install manager is never an executable command in the registry.
+  assert.ok(!names.includes('coreutils-manager'));
+  assert.deepEqual([...registered, '['].sort(), selectors.filter(name => name !== 'coreutils-manager').sort());
+  const covered = new Set(cases.filter(test => !test.requiresAlias).map(test => test.argv?.[0]));
+  for (const { name, backend } of commands) {
+    if (['coreutils', 'fastsh'].includes(backend)) {
+      assert.ok(covered.has(name), 'missing staged CLI vector for ' + name);
+    }
+  }
 }
 
 async function main() {
@@ -142,7 +187,7 @@ async function main() {
   const exe = path.resolve(process.argv[2]);
   const components = path.join(path.dirname(exe), 'components');
   assert.ok((await fs.stat(exe)).isFile(), 'staged executable must exist');
-  assert.ok((await fs.stat(path.join(components, 'manifest.json'))).isFile(), 'staged manifest must exist');
+  const manifest = JSON.parse(await fs.readFile(path.join(components, 'manifest.json'), 'utf8'));
   const contract = JSON.parse(await fs.readFile(fileURLToPath(new URL(
     '../contracts/cli-v1/vectors.json', import.meta.url)), 'utf8'));
   assert.equal(contract.schemaVersion, 1);
@@ -154,13 +199,16 @@ async function main() {
     const caps = JSON.parse(tryDecode(probe.stdout));
     assert.equal(caps.schemaVersion, 1);
     assert.equal(caps.platform.os, 'windows');
-    assert.equal(caps.platform.arch, 'x86_64');
+    assert.ok(['x86_64', 'aarch64'].includes(caps.platform.arch));
+    assert.equal(manifest.platform, 'windows-' + caps.platform.arch);
     assert.equal(caps.rootConfigured, true);
     assert.equal(caps.osSandbox, false);
     assert.equal(caps.components.coreutils.configured, true);
     assert.equal(caps.components.fastsh.configured, true);
-    assert.ok(caps.components.coreutils.shellAliases.includes('base64'));
+    const aliases = caps.components.coreutils.shellAliases;
+    assert.deepEqual([...aliases].sort(), [...(manifest.coreutilsAliases ?? [])].sort());
     assert.deepEqual(caps.registry.dialects, ['argv', 'posix-subset']);
+    checkRegistry(caps, components, tempRoot, contract.cases);
 
     const caseIds = new Set();
     const failures = [];
@@ -168,7 +216,7 @@ async function main() {
       assert.ok(!caseIds.has(vector.id), 'duplicate case ID: ' + vector.id);
       caseIds.add(vector.id);
       try {
-        await checkVector(exe, components, tempRoot, contract.files, vector);
+        await checkVector(exe, components, tempRoot, contract.files, vector, aliases);
         console.log('PASS ' + vector.id);
       } catch (error) {
         console.error('FAIL ' + vector.id + ': ' + error.message);
@@ -186,6 +234,6 @@ async function main() {
 }
 
 main().catch(error => {
-  console.error(error.message);
+  console.error(error);
   process.exitCode = 1;
 });

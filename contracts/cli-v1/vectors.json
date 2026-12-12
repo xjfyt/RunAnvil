@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "format": "Windows x64 包后 CLI 验收向量。每个用例独立写入 files。stdin 表示通过 exec --stdin 传入的字节。expected.stdout 按 UTF-8 或 base64 比对完整字节，stdoutContains 比对稳定片段。expected.files 列出新增或替换的文件，其余原件须保留。未知命令和工作目录越界在启动后端前失败。",
+  "format": "Windows x64 和 arm64 包后 CLI 验收向量。每个用例独立写入 files 和可选的 emptyDirectories。stdin 表示通过 exec --stdin 传入的字节。expected.stdout 按 UTF-8 或 base64 比对完整字节，stdoutContains 比对稳定片段，stdoutPattern 验证动态结果。expected.files 列出新增或替换的文件，null 表示删除，其余原件须保留。expected.directories 验证目录是否存在，hardLinks 验证文件身份。若 requiresAlias 所指的硬链接未配置，则采用 expectedWithoutAlias 断言。未知命令和工作目录越界在启动后端前失败。",
   "files": {
     "source.txt": {
       "utf8": "alpha\nbeta\ngamma\n"
@@ -37,6 +37,24 @@
     },
     "legacy.txt": {
       "base64": "1tDOxA=="
+    },
+    "sample.rs": {
+      "utf8": "// demo\npub fn scan() -> u32 {\n    1\n}\nfn other() {}\n"
+    },
+    "build.log": {
+      "utf8": "   Compiling one v0.1\n   Compiling two v0.1\n   Compiling three v0.1\n   Compiling four v0.1\n   Compiling five v0.1\n\u001b[31merror: major issue\u001b[0m\n"
+    },
+    ".hidden-test": {
+      "utf8": "hidden\n"
+    },
+    "a'b.txt": {
+      "utf8": "abc\n"
+    },
+    "deps.txt": {
+      "utf8": "alpha beta\nbeta gamma\n"
+    },
+    "indented.txt": {
+      "utf8": "        indent\n"
     }
   },
   "cases": [
@@ -430,6 +448,312 @@
       }
     },
     {
+      "id": "ls",
+      "argv": ["ls", "-1", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "source.txt\n" }
+    },
+    {
+      "id": "touch",
+      "argv": ["touch", "new.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "", "files": { "new.txt": "" } }
+    },
+    {
+      "id": "mkdir",
+      "argv": ["mkdir", "-p", "a/b"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "", "directories": { "a/b": true } }
+    },
+    {
+      "id": "rmdir",
+      "emptyDirectories": ["empty"],
+      "argv": ["rmdir", "empty"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "", "directories": { "empty": false } }
+    },
+    {
+      "id": "cp",
+      "argv": ["cp", "binary.dat", "copy.dat"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "", "files": { "copy.dat": { "base64": "AP8KAAQ=" } } }
+    },
+    {
+      "id": "mv",
+      "argv": ["mv", "edit.txt", "中文 空格/renamed.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "", "files": { "edit.txt": null, "中文 空格/renamed.txt": "abcdef\n" } }
+    },
+    {
+      "id": "rm",
+      "argv": ["rm", "edit.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "", "files": { "edit.txt": null } }
+    },
+    {
+      "id": "pwd",
+      "argv": ["pwd"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdoutContains": "\\pwd\n" }
+    },
+    {
+      "id": "dirname",
+      "argv": ["dirname", "alpha/beta"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "alpha\n" }
+    },
+    {
+      "id": "basename",
+      "argv": ["basename", "alpha/beta"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "beta\n" }
+    },
+    {
+      "id": "realpath",
+      "argv": ["realpath", "--relative-to=.", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "source.txt\n" }
+    },
+    {
+      "id": "readlink",
+      "argv": ["readlink", "-f", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdoutContains": "\\readlink\\source.txt\n" }
+    },
+    {
+      "id": "ln",
+      "argv": ["ln", "source.txt", "alias.txt"],
+      "expected": {
+        "cliExit": 0, "backend": "coreutils", "stdout": "",
+        "files": { "alias.txt": "alpha\nbeta\ngamma\n" },
+        "hardLinks": { "alias.txt": "source.txt" }
+      }
+    },
+    {
+      "id": "unlink",
+      "argv": ["unlink", "edit.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "", "files": { "edit.txt": null } }
+    },
+    {
+      "id": "mktemp-dry-run",
+      "argv": ["mktemp", "-u", "sample-XXXX"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdoutPattern": "^sample-[A-Za-z0-9]{4}\n$" }
+    },
+    {
+      "id": "xargs-stdin",
+      "argv": ["xargs", "-n", "1"],
+      "stdin": "alpha beta\n",
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "alpha\nbeta\n" }
+    },
+    {
+      "id": "cut-stdin",
+      "argv": ["cut", "-d,", "-f2"],
+      "stdin": "alpha,beta\n",
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "beta\n" }
+    },
+    {
+      "id": "tr-stdin",
+      "argv": ["tr", "a-z", "A-Z"],
+      "stdin": "alpha,beta\n",
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "ALPHA,BETA\n" }
+    },
+    {
+      "id": "tee-stdin",
+      "argv": ["tee", "written.txt"],
+      "stdin": "alpha,beta\n",
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "alpha,beta\n", "files": { "written.txt": "alpha,beta\n" } }
+    },
+    {
+      "id": "printf",
+      "argv": ["printf", "%s_%s", "one", "two"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "one_two" }
+    },
+    {
+      "id": "yes-version",
+      "argv": ["yes", "--version"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdoutContains": "yes (uutils coreutils)" }
+    },
+    {
+      "id": "test-file",
+      "argv": ["test", "-f", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "" }
+    },
+    {
+      "id": "md5sum",
+      "argv": ["md5sum", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "6c7831c26f0d0a5f807006854aa682f4  source.txt\n" }
+    },
+    {
+      "id": "df",
+      "argv": ["df", "--output=size", "."],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdoutPattern": "^\\s*1K-blocks\\s+[0-9]+\n$" }
+    },
+    {
+      "id": "du",
+      "argv": ["du", "-b", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "17\tsource.txt\n" }
+    },
+    {
+      "id": "date-utc",
+      "argv": ["date", "-u", "-d", "@0", "+%Y-%m-%d"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "1970-01-01\n" }
+    },
+    {
+      "id": "hostname",
+      "argv": ["hostname"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdoutPattern": "^[^\\r\\n]+\n$" }
+    },
+    {
+      "id": "nproc",
+      "argv": ["nproc"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdoutPattern": "^[1-9][0-9]*\n$" }
+    },
+    {
+      "id": "arch",
+      "argv": ["arch"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdoutPattern": "^(x86_64|aarch64|arm64)\n$" }
+    },
+    {
+      "id": "env-clean",
+      "argv": ["env", "-i", "CHECK=ok"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "CHECK=ok\n" }
+    },
+    {
+      "id": "printenv-absent",
+      "argv": ["printenv", "RUNANVIL_UNUSED_VAR"],
+      "expected": { "cliExit": 1, "backend": "coreutils", "stdout": "" }
+    },
+    {
+      "id": "stat-size",
+      "argv": ["stat", "-c", "%s", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "17\n" }
+    },
+    {
+      "id": "nl",
+      "argv": ["nl", "-w1", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "1\talpha\n2\tbeta\n3\tgamma\n" }
+    },
+    {
+      "id": "b2sum",
+      "argv": ["b2sum", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "e68e2f5b10cb778901b89ca26a5576f535eeec2185d0349c0486c41a1caf7e0eedfb289a6058298cc7c39887d0d051023fd4a0d7e1abb47fdc623dd40fb36c7b  source.txt\n" }
+    },
+    {
+      "id": "base32",
+      "argv": ["base32", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "MFWHA2DBBJRGK5DBBJTWC3LNMEFA====\n" }
+    },
+    {
+      "id": "basenc",
+      "argv": ["basenc", "--base64url", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "YWxwaGEKYmV0YQpnYW1tYQo=\n" }
+    },
+    {
+      "id": "cksum",
+      "argv": ["cksum", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "1253032073 17 source.txt\n" }
+    },
+    {
+      "id": "comm",
+      "argv": ["comm", "-12", "source.txt", "duplicates.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "alpha\nbeta\n" }
+    },
+    {
+      "id": "csplit",
+      "argv": ["csplit", "source.txt", "2"],
+      "expected": {
+        "cliExit": 0, "backend": "coreutils", "stdout": "6\n11\n",
+        "files": { "xx00": "alpha\n", "xx01": "beta\ngamma\n" }
+      }
+    },
+    {
+      "id": "expr",
+      "argv": ["expr", "8", "+", "3"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "11\n" }
+    },
+    {
+      "id": "factor",
+      "argv": ["factor", "42"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "42: 2 3 7\n" }
+    },
+    {
+      "id": "fmt",
+      "argv": ["fmt", "-w", "12", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "alpha beta\ngamma\n" }
+    },
+    {
+      "id": "fold",
+      "argv": ["fold", "-w", "2", "edit.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "ab\ncd\nef\n" }
+    },
+    {
+      "id": "link",
+      "argv": ["link", "source.txt", "linked.txt"],
+      "expected": {
+        "cliExit": 0, "backend": "coreutils", "stdout": "",
+        "files": { "linked.txt": "alpha\nbeta\ngamma\n" },
+        "hardLinks": { "linked.txt": "source.txt" }
+      }
+    },
+    {
+      "id": "numfmt",
+      "argv": ["numfmt", "--to=iec", "2048"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "2.0K\n" }
+    },
+    {
+      "id": "od",
+      "argv": ["od", "-An", "-tx1", "binary.dat"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": " 00 ff 0a 00 04\n" }
+    },
+    {
+      "id": "pathchk",
+      "argv": ["pathchk", "-p", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "" }
+    },
+    {
+      "id": "pr",
+      "argv": ["pr", "-t", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "alpha\nbeta\ngamma\n" }
+    },
+    {
+      "id": "ptx",
+      "argv": ["ptx", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdoutContains": "alpha\n" }
+    },
+    {
+      "id": "sha1sum",
+      "argv": ["sha1sum", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "6cb493e15e2b527941e27b5a45c1d001a2ab31d7  source.txt\n" }
+    },
+    {
+      "id": "sha224sum",
+      "argv": ["sha224sum", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "904f0e4c8e8b798faea277f1ac22cbf00d2aeffd7b29f59596837a86  source.txt\n" }
+    },
+    {
+      "id": "sha384sum",
+      "argv": ["sha384sum", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "c700b16d7995ad0351a23f875fa6574b8890f707769c3d6326224830cea519906cd2ff18aa4b81bce4fc6045c4ef92dd  source.txt\n" }
+    },
+    {
+      "id": "sha512sum",
+      "argv": ["sha512sum", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "3aa105de7358fb8a318495e8868486c6cb652f7242a45a3e5cb6b0f28096d7698f3ded963ad2dce69940672913282224301c60203aa24729fad52f5f51333155  source.txt\n" }
+    },
+    {
+      "id": "shuf",
+      "argv": ["shuf", "-i", "1-1"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "1\n" }
+    },
+    {
+      "id": "sum",
+      "argv": ["sum", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "24311     1 source.txt\n" }
+    },
+    {
+      "id": "tsort",
+      "argv": ["tsort", "deps.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "alpha\nbeta\ngamma\n" }
+    },
+    {
+      "id": "unexpand",
+      "argv": ["unexpand", "indented.txt"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdout": "\tindent\n" }
+    },
+    {
+      "id": "uptime",
+      "argv": ["uptime", "-p"],
+      "expected": { "cliExit": 0, "backend": "coreutils", "stdoutContains": "up " }
+    },
+    {
       "id": "sed",
       "argv": [
         "sed",
@@ -530,8 +854,85 @@
       }
     },
     {
+      "id": "outline-matching-declarations",
+      "argv": ["outline", "--match", "fn scan", "sample.rs"],
+      "expected": { "cliExit": 0, "backend": "fastsh", "stdout": "sample.rs:2: pub fn scan() -> u32\n" }
+    },
+    {
+      "id": "slice-multi-file",
+      "argv": ["slice", "source.txt:2-3", "中文 数据.txt:1-1"],
+      "expected": { "cliExit": 0, "backend": "fastsh", "stdout": "==> source.txt:2-3 (of 3) <==\n2: beta\n3: gamma\n\n==> 中文 数据.txt:1-1 (of 2) <==\n1: A 10\n" }
+    },
+    {
+      "id": "slice-single-quote",
+      "argv": ["slice", "a'b.txt:1-1"],
+      "expected": { "cliExit": 0, "backend": "fastsh", "stdout": "==> a'b.txt:1-1 (of 1) <==\n1: abc\n" }
+    },
+    {
+      "id": "slice-invalid-spec",
+      "argv": ["slice", "source.txt"],
+      "expected": { "cliExit": 1, "backend": "fastsh", "stdout": "", "stderrContains": "invalid spec" }
+    },
+    {
+      "id": "compact-preserves-error",
+      "argv": ["compact", "build.log"],
+      "expected": { "cliExit": 0, "backend": "fastsh", "stdout": "[folded 5 build/compile progress lines]\nerror: major issue\n" }
+    },
+    {
+      "id": "rg-files-glob",
+      "argv": ["rg", "--files", "-g", "*.rs"],
+      "expected": { "cliExit": 0, "backend": "fastsh", "stdout": "sample.rs\n" }
+    },
+    {
+      "id": "rg-context",
+      "argv": ["rg", "-n", "-C", "1", "beta", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "fastsh", "stdout": "1-alpha\n2:beta\n3-gamma\n" }
+    },
+    {
+      "id": "rg-fixed-no-match",
+      "argv": ["rg", "-n", "-F", "b.ta", "source.txt"],
+      "expected": { "cliExit": 1, "backend": "fastsh", "stdout": "" }
+    },
+    {
+      "id": "rg-multiple-counts",
+      "argv": ["rg", "--counts", "-e", "alpha", "-e", "beta", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "fastsh", "stdout": "alpha\t1\nbeta\t1\n" }
+    },
+    {
+      "id": "rg-unsupported-json",
+      "argv": ["rg", "--json", "beta", "source.txt"],
+      "expected": { "cliExit": 2, "backend": "fastsh", "stdout": "", "stderrContains": "unsupported flag '--json'" }
+    },
+    {
+      "id": "fd-hidden",
+      "argv": ["fd", "--hidden", "-t", "f", "hidden-test", "."],
+      "expected": { "cliExit": 0, "backend": "fastsh", "stdout": ".hidden-test\n" }
+    },
+    {
+      "id": "fd-max-depth",
+      "argv": ["fd", "--no-ignore", "-t", "f", "--max-depth", "1", "sample", "."],
+      "expected": { "cliExit": 0, "backend": "fastsh", "stdout": "sample.rs\n" }
+    },
+    {
+      "id": "sed-range",
+      "argv": ["sed", "-n", "2,3p", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "fastsh", "stdout": "beta\ngamma\n" }
+    },
+    {
+      "id": "pipeline-without-aliases",
+      "script": "rg -n beta source.txt | head -n 1",
+      "expected": { "cliExit": 0, "backend": "fastsh", "stdout": "2:beta\n" }
+    },
+    {
       "id": "mixed-component-pipeline",
-      "script": "base64 source.txt | head -n 1",
+      "requiresAlias": "base64",
+      "script": "set -o pipefail; base64 source.txt | head -n 1",
+      "expectedWithoutAlias": {
+        "cliExit": 127,
+        "backend": "fastsh",
+        "stdout": "",
+        "stderrContains": "base64: command not found"
+      },
       "expected": {
         "cliExit": 0,
         "backend": "fastsh",
