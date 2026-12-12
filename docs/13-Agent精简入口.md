@@ -19,6 +19,8 @@ runanvil capabilities --agent
 
 当 `filesHasMore` 为 `true` 时，当前列表只展示部分匹配，可缩小查询范围。只需判断目录里有没有目标文件，可将第一条改为 `{"argv":["files","--quiet","--ext","rs","src"]}`，根据退出码判断。读多处代码时，把行号区间放在同一次 `slice --batch` 请求中。路径使用当前目录内普通 UTF-8 文件的相对路径。Windows 的 Rust 嵌入方若只配置了 fastsh、没有为运行时指定工作进程，示例仍为普通 `slice`。
 
+还不知道行号时，先用 `{"argv":["outline","--symbols","src/main.rs"]}` 查看[声明和行号](14-代码大纲.md)，再用 `slice --batch` 读取函数上下文。
+
 ## 接入
 
 | 入口 | 请求 |

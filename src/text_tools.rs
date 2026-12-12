@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 
 const MAX_FILES: usize = 32;
 const MAX_LINE: usize = 256 * 1024;
-const MAX_INPUT: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_INPUT: usize = 16 * 1024 * 1024;
 const MAX_OUTPUT: usize = 1024 * 1024;
 const SLICE: &str = "slice [--batch] [-C N | --context N] [-N | --no-line-number] [--] FILE:START-END|FILE:LINE ...";
 const COMPACT: &str = "compact [--] FILE ...";
@@ -210,7 +210,7 @@ fn range(spec: &str, context: usize) -> Option<(&str, usize, usize)> {
     }
 }
 
-fn append(out: &mut String, text: &str) -> Result<(), String> {
+pub(crate) fn append(out: &mut String, text: &str) -> Result<(), String> {
     if text.len() > MAX_OUTPUT - out.len() {
         return Err("output exceeds 1 MiB".into());
     }
@@ -278,7 +278,7 @@ pub(crate) fn open_file(root: &Path, name: &str) -> io::Result<File> {
 
 // Charge actual bytes as they arrive, without allocating a whole file or
 // trusting its initial length while another process may be writing.
-fn scan(
+pub(crate) fn scan(
     root: &Path,
     name: &str,
     budget: &mut usize,

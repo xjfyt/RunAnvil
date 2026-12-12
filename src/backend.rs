@@ -259,6 +259,9 @@ fn plan_argv(mut argv: Vec<String>) -> Result<Plan, PlanError> {
         });
     }
 
+    if name == "outline" && args.first().is_some_and(|flag| flag == "--symbols") {
+        return Ok(worker_plan("outline", &args[1..]));
+    }
     if name == "slice" && batch_slice(args) {
         return Ok(worker_plan("slice-batch", &args[1..]));
     }
@@ -370,7 +373,7 @@ fn plan_argv(mut argv: Vec<String>) -> Result<Plan, PlanError> {
 }
 
 fn worker_name(name: &str) -> Option<&'static str> {
-    ["processes", "slice", "compact"]
+    ["processes", "slice", "compact", "outline"]
         .into_iter()
         .find(|item| *item == name)
 }
@@ -552,6 +555,7 @@ pub fn capabilities() -> Value {
     );
     if cfg!(unix) {
         for (name, backend, origin) in [
+            ("outline", "builtin", "RunAnvil"),
             ("slice", "builtin", "RunAnvil"),
             ("compact", "builtin", "RunAnvil"),
             ("fdfind", "fd", "sharkdp/fd"),
@@ -756,6 +760,38 @@ mod tests {
             }
         }
         assert!(!unique_names.contains("coreutils-manager"));
+    }
+
+    #[test]
+    fn outline_symbols_is_a_worker_without_changing_the_ordinary_route() {
+        let args = ["outline", "--symbols", "--limit", "2", "--", "-a b.rs"];
+        let Plan::Worker {
+            command,
+            args: rest,
+        } = plan(argv(&args)).unwrap()
+        else {
+            panic!("outline --symbols requires a worker");
+        };
+        assert_eq!(command, "outline");
+        assert_eq!(rest, args[2..]);
+        let ordinary = plan(argv(&["outline", "file.rs"])).unwrap();
+        #[cfg(windows)]
+        assert!(matches!(
+            ordinary,
+            Plan::External {
+                component: ComponentId::Fastsh,
+                ..
+            }
+        ));
+        #[cfg(unix)]
+        assert!(matches!(
+            ordinary,
+            Plan::Worker {
+                command: "outline",
+                ..
+            }
+        ));
+        assert!(!has_alternative(&args.map(String::from)));
     }
 
     #[test]

@@ -122,6 +122,22 @@ try {
   assert.equal(run(['processes', '--limit', '0'], 1).stdoutText, '');
   assert.match(run(['processes', '--pid', String(process.pid)]).stdoutText, /^PID\tPPID\tNAME\n/);
 
+  const outline = ['outline', '--symbols'];
+  const symbols = run([...outline, 'src/中文 文件.rs']);
+  assert.equal(symbols.backend, 'builtin');
+  assert.equal(symbols.stdoutText, 'src/中文 文件.rs:1: fn f()\n');
+  fs.writeFileSync(path.join(root, 'api.py'), '"""def ghost(): pass"""\nclass Store:\n    async def find(self): pass\n');
+  assert.equal(run([...outline, '--contains', 'find', 'api.py']).stdoutText, 'api.py:3: async def find(self):\n');
+  assert.equal(run([...outline, '--contains', 'ghost', 'api.py']).stdoutText, '');
+  assert.equal(run([...outline, '--limit', '1', 'api.py']).stdoutText, 'api.py:2: class Store:\n... [truncated at 1 outline lines]\n');
+  if (!windows) assert.equal(run(['outline', 'a.rs']).stdoutText, 'a.rs:1: fn main()\n');
+  for (const arg of ['../a.rs', 'before.txt', 'missing.rs']) {
+    const failed = execute([...outline, arg], 1, fallback);
+    assert.equal(failed.stdoutText, '');
+    assert.equal(failed.fallback, undefined);
+    assert.match(failed.stderrText, /^outline:/);
+  }
+
   const ranges = ['slice', 'before.txt:2-3', 'after.txt:1-1'];
   const lines = '==> before.txt:2-3 (of 3) <==\n2: two\n3: three\n\n==> after.txt:1-1 (of 3) <==\n1: one\n';
   assert.equal(run(ranges).stdoutText, lines);
@@ -234,6 +250,9 @@ try {
   const sampled = await request([...limitedFiles, '1']);
   assert.equal(sampled.filesHasMore, true);
   assert.equal(sampled.stdout, first.stdoutText);
+  const symbolReply = await request([...outline, 'src/中文 文件.rs']);
+  assert.equal(symbolReply.stdout, symbols.stdoutText);
+  assert.equal(symbolReply.backend, 'builtin');
   const viaClient = await request(batch);
   assert.equal(viaClient.stdout, ordered);
   assert.equal(viaClient.fallback, undefined);
