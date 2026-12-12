@@ -214,7 +214,7 @@ def package(platform, output):
                 raise ValueError(f"round-trip mismatch: {p.name}")
         subprocess.run(["node", ROOT / "scripts/test-client.mjs", unpacked / binary, "--packaged"],
                        cwd=ROOT, check=True, timeout=180)
-        tests = ["test-package", "test-protocol"]
+        tests = ["test-package", "test-protocol", "test-workspace"]
         if windows:
             tests.append("test-staged")
         for test in tests:

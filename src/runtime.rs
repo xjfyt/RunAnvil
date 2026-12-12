@@ -43,6 +43,19 @@ pub struct RunResult {
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
     pub capture_complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Fallback>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_meaning: Option<&'static str>,
+}
+
+/// A route chosen before starting any process, never a replay.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Fallback {
+    pub requested: &'static str,
+    pub selected: &'static str,
+    pub reason: &'static str,
 }
 
 #[derive(Debug)]
@@ -58,6 +71,52 @@ impl RuntimeError {
             message: message.into(),
         }
     }
+
+    /// Classify failures using the stage that generated the error, not process output.
+    pub fn details(&self) -> Value {
+        let (phase, state, hint) = match self.code {
+            "execution_failed" => (
+                "execution",
+                "unknown",
+                "Inspect effects before retrying. Execution may have started.",
+            ),
+            "component_invalid" => (
+                "verification",
+                "notStarted",
+                "Verify the installed package and its checksums.",
+            ),
+            "component_unavailable" | "unknown_command" => (
+                "selection",
+                "notStarted",
+                "Check capabilities and the selected component.",
+            ),
+            "invalid_cwd" | "cwd_outside_root" => (
+                "cwd",
+                "notStarted",
+                "Choose an existing working directory inside the configured root.",
+            ),
+            "scripts_disabled" | "host_supervision_required" => (
+                "authorization",
+                "notStarted",
+                "Check the session permissions.",
+            ),
+            "invalid_command"
+            | "invalid_invocation"
+            | "unsupported_stdin"
+            | "invalid_budget"
+            | "unsupported_platform" => (
+                "validation",
+                "notStarted",
+                "Check the command arguments and limits.",
+            ),
+            _ => (
+                "unknown",
+                "unknown",
+                "Inspect the original failure before retrying.",
+            ),
+        };
+        json!({"code":self.code,"phase":phase,"executionState":state,"hint":hint})
+    }
 }
 
 impl fmt::Display for RuntimeError {
@@ -72,6 +131,8 @@ pub struct Runtime {
     components: Components,
     root: Option<PathBuf>,
     default_cwd: PathBuf,
+    worker: Option<PathBuf>,
+    allow_fallback: bool,
     #[cfg(unix)]
     allow_posix_scripts: bool,
 }
@@ -100,7 +161,9 @@ impl Runtime {
             check_host(root)?;
         }
         let scope = match plan {
-            Plan::Native { .. } | Plan::System { .. } => ComponentScope::Native,
+            Plan::Native { .. } | Plan::System { .. } | Plan::Worker { .. } => {
+                ComponentScope::Native
+            }
             Plan::External { component, .. } => ComponentScope::Only(*component),
             #[cfg(unix)]
             Plan::PosixShell(_) => return Self::open_for_script(components, root),
@@ -132,9 +195,62 @@ impl Runtime {
             components,
             root,
             default_cwd,
+            worker: None,
+            allow_fallback: false,
             #[cfg(unix)]
             allow_posix_scripts: false,
         })
+    }
+
+    /// Explicitly supply the trusted RunAnvil CLI. Never launch an embedding host as a worker.
+    pub fn with_worker(mut self, executable: &Path) -> Result<Self, RuntimeError> {
+        if !executable.is_absolute() || !executable.is_file() {
+            return Err(RuntimeError::new(
+                "component_invalid",
+                "expected an absolute RunAnvil worker path",
+            ));
+        }
+        self.worker = Some(executable.to_owned());
+        Ok(self)
+    }
+
+    /// Opt in to the documented pre-execution alternatives only.
+    pub fn with_fallback(mut self) -> Self {
+        self.allow_fallback = true;
+        self
+    }
+
+    /// Single-command CLI verifies only the selected alternative, if needed.
+    pub fn with_cli_fallback(
+        mut self,
+        directory: Option<&Path>,
+        plan: &Plan,
+    ) -> Result<Self, RuntimeError> {
+        if cfg!(windows)
+            && let Plan::External {
+                component: ComponentId::Omnidiff,
+                args,
+            } = plan
+            && args.first().is_some_and(|arg| arg == "--context")
+            && self.components.executable(ComponentId::Omnidiff).is_none()
+        {
+            self.components =
+                Components::load_with_scope(directory, ComponentScope::Only(ComponentId::Fastsh))
+                    .map_err(|error| RuntimeError::new("component_invalid", error.to_string()))?;
+        }
+        Ok(self.with_fallback())
+    }
+
+    fn worker_args(
+        &self,
+        command: &str,
+        mut args: Vec<std::ffi::OsString>,
+    ) -> Result<(PathBuf, Vec<std::ffi::OsString>), RuntimeError> {
+        let program = self.worker.clone().ok_or_else(|| {
+            RuntimeError::new("component_unavailable", "No RunAnvil worker configured")
+        })?;
+        args.splice(0..0, ["__worker".into(), command.into()]);
+        Ok((program, args))
     }
 
     /// Permit trusted callers to use the system /bin/sh. The working directory
@@ -160,7 +276,11 @@ impl Runtime {
                 if let Some(id) = command["backend"].as_str()
                     && id != "system"
                 {
-                    command["available"] = components[id]["configured"].clone();
+                    command["available"] = if id == "builtin" {
+                        json!(self.worker.is_some())
+                    } else {
+                        components[id]["configured"].clone()
+                    };
                 }
             }
         }
@@ -172,6 +292,7 @@ impl Runtime {
             "components": components,
             "rootConfigured": self.root.is_some(),
             "osSandbox": false,
+            "fallbackEnabled": self.allow_fallback,
             "hostSupervisedExec": process::HOST_SUPERVISED_SUPPORTED,
             "limits": {
                 "maxArguments": MAX_ARGUMENTS,
@@ -252,6 +373,10 @@ impl Runtime {
         check_host(self.root.as_deref())?;
         let cwd = self.resolve_cwd(requested_cwd)?;
         let result = match Self::plan_args(argv)? {
+            Plan::Worker { command, args } => {
+                let (program, args) = self.worker_args(command, args)?;
+                process::execute_host_supervised(&program, &args, &cwd, None, None)
+            }
             Plan::Native { command, args } => {
                 let output =
                     native_execute(command, &args, MAX_COMMAND_BYTES, &AtomicBool::new(false));
@@ -314,9 +439,44 @@ impl Runtime {
                 "maxOutputBytes 须在 0 到 1048576 之间",
             ));
         }
-        let plan = backend::plan(invocation)
+        let meaning = match &invocation {
+            Invocation::Argv(argv) => backend::exit_one_meaning(argv),
+            Invocation::Posix(_) => None,
+        };
+        let fallback_argv = match &invocation {
+            Invocation::Argv(argv)
+                if self.allow_fallback && !inherit_stdin && backend::has_alternative(argv) =>
+            {
+                Some(argv.clone())
+            }
+            _ => None,
+        };
+        let mut plan = backend::plan(invocation)
             .map_err(|error| RuntimeError::new(error.code, error.message))?;
+        let mut fallback = None;
+        if let Plan::External { component, .. } = &plan
+            && self.components.executable(*component).is_none()
+            && let Some(argv) = fallback_argv
+            && let Some((requested, selected, alternate)) = backend::fallback_plan(&argv)
+        {
+            fallback = Some(Fallback {
+                requested,
+                selected,
+                reason: "component_unavailable",
+            });
+            plan = alternate;
+        }
         let (program, args, backend, shell, bundle_dir) = match plan {
+            Plan::Worker { command, args } => {
+                if inherit_stdin {
+                    return Err(RuntimeError::new(
+                        "unsupported_stdin",
+                        "Worker commands do not accept stdin",
+                    ));
+                }
+                let (program, args) = self.worker_args(command, args)?;
+                (program, args, "builtin", false, None)
+            }
             Plan::Native { command, args } => {
                 let output = native_execute(command, &args, output_limit, cancel);
                 return Ok(receipt(output, "native", "process", compact));
@@ -375,12 +535,17 @@ impl Runtime {
             cancel,
         )
         .map_err(|error| RuntimeError::new("execution_failed", error.to_string()))?;
-        Ok(receipt(
+        let mut result = receipt(
             output,
             backend,
             if shell { "shell" } else { "process" },
             compact,
-        ))
+        );
+        result.fallback = fallback;
+        if result.termination == "exited" && result.exit_code == Some(1) {
+            result.exit_meaning = meaning;
+        }
+        Ok(result)
     }
 
     #[cfg(unix)]
@@ -552,5 +717,7 @@ fn receipt(
         stdout_truncated: output.stdout_truncated,
         stderr_truncated: output.stderr_truncated,
         capture_complete: output.capture_complete,
+        fallback: None,
+        exit_meaning: None,
     }
 }

@@ -8,7 +8,9 @@
 
 ```sh
 runanvil capabilities --compact
-runanvil exec -- ripgrep --files -g '*.rs' src
+runanvil exec -- files --ext rs --sort path src
+runanvil exec -- processes --name node --limit 10 --json
+runanvil exec -- slice src/main.rs:1-20
 runanvil exec -- ripgrep --no-config --json 'fn main' src
 runanvil exec --json --max-output-bytes 4096 -- head -n 40 README.md
 runanvil exec -- jq -r '.name' package.json
@@ -16,10 +18,10 @@ runanvil exec -- jq -r '.name' package.json
 
 | 平台 | 随包工具 | 其他能力 |
 | --- | --- | --- |
-| Windows x64 / ARM64 | Microsoft Coreutils、fastsh、ripgrep | 89 个命令名和 `[`，支持 `run` 脚本、`slice`、`outline`、`compact`、Windows Job 托管 |
+| Windows x64 / ARM64 | Microsoft Coreutils、fastsh、ripgrep | 91 个基础命令名和 `[`，支持 `run` 脚本、`slice`、`outline`、`compact`、Windows Job 托管 |
 | Linux、macOS 的 x64 / ARM64 | ripgrep、fd、jq | 直接调用固定系统目录中可用的注册工具。BSD 与 GNU 参数存在差异，支持字面 argv 和显式 `run --dialect posix` |
 
-跨平台需要原版搜索参数时用 `ripgrep`。Windows 的 `rg` 走 fastsh 子集，可用 `--counts`，不支持原版 JSON 事件。精简查询按后端列出当前可用命令。各平台完整信息见 `capabilities` 的 `registry.commands`、`available`、`backend`、`nativeFastPath`。
+[文件与进程检索](docs/12-文件与进程检索.md)提供跨平台的 `files`、`processes`。选择 `slice` 可一次读取多个行号区间，`compact` 可折叠重复日志。两者的[输入限制](docs/06-命令矩阵.md)随平台而异。跨平台需要原版搜索参数时用 `ripgrep`。Windows 的 `rg` 走 fastsh 子集，可用 `--counts`，不支持原版 JSON 事件。精简查询按后端列出当前可用命令。各平台完整信息见 `capabilities` 的 `registry.commands`、`available`、`backend`、`nativeFastPath`。
 
 ### 可选工具
 
@@ -48,6 +50,8 @@ runanvil --root . serve stdio --allow-execution
 ```json
 {"jsonrpc":"2.0","id":1,"method":"execute","params":{"argv":["ripgrep","-n","TODO","src"],"outputFormat":"compact","maxOutputBytes":4096}}
 ```
+
+默认不自动换命令。已知可以接受文本差异降级时，使用 `runanvil exec --allow-fallback --json -- omnidiff old.py new.py`。替代只在启动前选择一次，回执说明实际后端。详见[错误与回退](docs/02-接口合同.md#错误与回退)。
 
 **执行具有当前账户的权限。** 根目录用于校验工作目录，并传给 fastsh 的内建操作。外部程序仍可访问其他路径或创建进程。仅把执行接口提供给受信任的客户端，按需在宿主侧提供审批和操作系统隔离。
 
