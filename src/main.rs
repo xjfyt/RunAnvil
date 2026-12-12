@@ -23,7 +23,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Show registered commands and installed backends.
-    Capabilities,
+    Capabilities {
+        /// Group available commands by backend in compact JSON.
+        #[arg(long)]
+        compact: bool,
+    },
     /// Run a registered command with literal arguments.
     Exec {
         #[command(flatten)]
@@ -119,10 +123,14 @@ fn dispatch(
     let components = components.as_deref().or(default_components.as_deref());
     let open = || Runtime::open(components, root.as_deref());
     match command {
-        Command::Capabilities => {
+        Command::Capabilities { compact } => {
             let runtime = open()?;
             let mut stdout = io::stdout().lock();
-            serde_json::to_writer_pretty(&mut stdout, &runtime.capabilities())?;
+            if compact {
+                serde_json::to_writer(&mut stdout, &runtime.compact_capabilities())?;
+            } else {
+                serde_json::to_writer_pretty(&mut stdout, &runtime.capabilities())?;
+            }
             writeln!(stdout)?;
             Ok(0)
         }

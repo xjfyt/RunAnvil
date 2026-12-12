@@ -102,9 +102,9 @@ impl Connection {
         })
     }
 
-    fn capabilities(&self) -> Value {
+    fn capabilities(&self, compact: bool) -> Value {
         json!({
-            "runtime": self.runtime.capabilities(),
+            "runtime": if compact { self.runtime.compact_capabilities() } else { self.runtime.capabilities() },
             "executionEnabled": self.allow_execution,
             "outputFormats": if self.protocol == Protocol::JsonRpc {
                 &["full", "compact"][..]
@@ -268,8 +268,8 @@ fn compact_result(result: RunResult) -> Value {
 fn tool_list(allow_execution: bool) -> Value {
     let mut tools = vec![json!({
         "name":"runanvil_capabilities",
-        "description":"Report command backend availability and protocol limits.",
-        "inputSchema":{"type":"object","additionalProperties":false},
+        "description":"Report command availability and limits. Use compact=true to group names by backend.",
+        "inputSchema":{"type":"object","properties":{"compact":{"type":"boolean"}},"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"openWorldHint":false}
     })];
     if allow_execution {
@@ -421,6 +421,26 @@ fn execute_request(
     }
 }
 
+fn describe(connection: &Connection, id: RequestId, params: &Value) -> io::Result<()> {
+    if !params.as_object().is_some_and(|args| {
+        args.iter()
+            .all(|(key, value)| key == "compact" && value.is_boolean())
+    }) {
+        return connection.send(error(
+            Some(&id),
+            -32602,
+            "expected optional boolean compact",
+            None,
+        ));
+    }
+    let caps = connection.capabilities(params["compact"] == true);
+    let result = match connection.protocol {
+        Protocol::JsonRpc => caps,
+        Protocol::Mcp => tool_text(caps.to_string(), false),
+    };
+    connection.send(response(&id, result))
+}
+
 fn handle_request(
     connection: &Connection,
     mut request: Value,
@@ -457,7 +477,12 @@ fn handle_request(
         if handshake.initialized {
             return connection.send(error(Some(&id), -32600, "already initialized", None));
         }
-        return match initialize(connection.protocol, &params, connection.capabilities()) {
+        let caps = if connection.protocol == Protocol::Mcp {
+            Value::Null
+        } else {
+            connection.capabilities(false)
+        };
+        return match initialize(connection.protocol, &params, caps) {
             Some(reply) => {
                 handshake.initialized = true;
                 connection.send(response(&id, reply))
@@ -484,9 +509,7 @@ fn handle_request(
     }
 
     match (connection.protocol, method) {
-        (Protocol::JsonRpc, "capabilities") => {
-            connection.send(response(&id, connection.capabilities()))
-        }
+        (Protocol::JsonRpc, "capabilities") => describe(connection, id, &params),
         (Protocol::JsonRpc, "execute") => execute_request(connection, id, params, workers),
         (Protocol::JsonRpc, "cancel") => {
             let Some(target) = params.get("requestId").and_then(RequestId::parse) else {
@@ -509,14 +532,7 @@ fn handle_request(
                 .map(Value::take)
                 .unwrap_or_else(|| json!({}));
             match params.get("name").and_then(Value::as_str) {
-                Some("runanvil_capabilities")
-                    if arguments.as_object().is_some_and(|args| args.is_empty()) =>
-                {
-                    connection.send(response(
-                        &id,
-                        tool_text(connection.capabilities().to_string(), false),
-                    ))
-                }
+                Some("runanvil_capabilities") => describe(connection, id, &arguments),
                 Some("runanvil_run") => execute_request(connection, id, arguments, workers),
                 _ => connection.send(error(
                     Some(&id),

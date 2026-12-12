@@ -7,7 +7,7 @@
 从 [Releases](https://github.com/xjfyt/RunAnvil/releases) 下载对应平台的归档，校验同一版本的 `SHA256SUMS` 后解压。保留 `components` 子目录。Windows 使用 `.\runanvil.exe`，Linux 和 macOS 使用 `./runanvil`。以下例子假设已把解压目录加入命令搜索路径。
 
 ```sh
-runanvil capabilities
+runanvil capabilities --compact
 runanvil exec -- ripgrep --files -g '*.rs' src
 runanvil exec -- ripgrep --no-config --json 'fn main' src
 runanvil exec --json --max-output-bytes 4096 -- head -n 40 README.md
@@ -19,7 +19,7 @@ runanvil exec -- jq -r '.name' package.json
 | Windows x64 / ARM64 | Microsoft Coreutils、fastsh、ripgrep | 89 个命令名和 `[`，支持 `run` 脚本、`slice`、`outline`、`compact`、Windows Job 托管 |
 | Linux、macOS 的 x64 / ARM64 | ripgrep、fd、jq | 直接调用固定系统目录中可用的注册工具。BSD 与 GNU 参数存在差异，支持字面 argv |
 
-跨平台需要原版搜索参数时用 `ripgrep`。Windows 的 `rg` 走 fastsh 子集，可用 `--counts`，不支持原版 JSON 事件。各平台可用性见 `capabilities` 的 `registry.commands`、`available`、`backend`、`nativeFastPath`。
+跨平台需要原版搜索参数时用 `ripgrep`。Windows 的 `rg` 走 fastsh 子集，可用 `--counts`，不支持原版 JSON 事件。精简查询按后端列出当前可用命令。各平台完整信息见 `capabilities` 的 `registry.commands`、`available`、`backend`、`nativeFastPath`。
 
 ## Agent 接入
 
