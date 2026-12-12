@@ -14,6 +14,8 @@ import tomllib
 import urllib.request
 import zipfile
 
+from compat import inspect_program
+
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = json.loads((ROOT / "assets.lock.json").read_bytes())
 VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf8"))["package"]["version"]
@@ -27,7 +29,8 @@ def digest(data):
 
 def fetch(entry):
     url = entry["url"]
-    if not url.startswith(("https://github.com/", "https://raw.githubusercontent.com/")):
+    if not url.startswith(("https://github.com/", "https://raw.githubusercontent.com/",
+                           "https://files.pythonhosted.org/packages/")):
         raise ValueError(f"unexpected source: {url}")
     CACHE.mkdir(parents=True, exist_ok=True)
     path = CACHE / entry["sha256"]
@@ -80,12 +83,28 @@ def unpack(entry, filename, licenses):
         return data
 
 
+def build_macos_jq(entry, licenses):
+    """The upstream macOS releases require 14.0. Build jq and its regex engine together."""
+    with tempfile.TemporaryDirectory(prefix="runanvil-jq-") as tmp:
+        with tarfile.open(fetch(entry), "r:gz") as archive:
+            archive.extractall(tmp, filter="data")
+        source = Path(tmp) / ("jq-" + LOCK["versions"]["jq"])
+        shutil.copyfile(source / "vendor/oniguruma/COPYING", licenses / "jq-oniguruma.txt")
+        env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET="12.0",
+                   CFLAGS="-O2 -mmacosx-version-min=12.0", LDFLAGS="-mmacosx-version-min=12.0")
+        subprocess.run(["./configure", "--disable-docs", "--disable-shared", "--enable-static",
+                        "--with-oniguruma=builtin"], cwd=source, env=env, check=True, timeout=180)
+        subprocess.run(["make", "-j3"], cwd=source, env=env, check=True, timeout=300)
+        return (source / "jq").read_bytes()
+
+
 def write_json(path, data):
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf8", newline="\n")
 
 
 def cargo_notices(licenses):
     target = subprocess.check_output(["rustc", "-vV"], text=True).split("host: ")[1].splitlines()[0]
+    target = target.replace("-linux-gnu", "-linux-musl")
     meta = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--format-version=1", "--filter-platform", target], cwd=ROOT))
     records = []
@@ -105,7 +124,11 @@ def stage(platform, dest):
     windows = platform.startswith("windows-")
     suffix = ".exe" if windows else ""
     binary = "runanvil" + suffix
-    source = ROOT / "target" / "release" / binary
+    target = ROOT / "target"
+    if platform.startswith("linux-"):
+        target /= platform.split("-", 1)[1] + "-unknown-linux-musl"
+    source = target / "release" / binary
+    compatibility = {binary: inspect_program(source, platform)}
     caps = json.loads(subprocess.check_output([source, "capabilities"]))
     if caps["version"] != VERSION or "{os}-{arch}".format(**caps["platform"]) != platform:
         raise ValueError("cargo version or native target mismatch")
@@ -115,7 +138,13 @@ def stage(platform, dest):
     licenses = dest / "licenses"
     licenses.mkdir()
     shutil.copy2(source, dest / binary)
-    shutil.copyfile(ROOT / "README.md", dest / "README.md")
+    for file in ["README.md", "LICENSE"]:
+        shutil.copyfile(ROOT / file, dest / file)
+    shutil.copytree(ROOT / "docs", dest / "docs", ignore=shutil.ignore_patterns(".*"))
+    clients = Path("clients/node")
+    (dest / clients).mkdir(parents=True)
+    for script in ["runanvil.mjs", "example.mjs", "bench.mjs"]:
+        shutil.copyfile(ROOT / clients / script, dest / clients / script)
     manifest = {"schemaVersion": 1, "platform": platform}
     assets = LOCK["platforms"][platform]
     notices = {key: value for key, value in LOCK["notices"].items() if key.split("-")[0] in assets}
@@ -124,15 +153,23 @@ def stage(platform, dest):
     cargo_notices(licenses)
     for key, entry in assets.items():
         filename = ("rg" if key == "ripgrep" else key) + suffix
-        data = unpack(entry, filename, licenses)
+        if entry.get("build") == "macos-source" and key == "jq" and platform.startswith("macos-"):
+            data = build_macos_jq(entry, licenses)
+        else:
+            data = unpack(entry, filename, licenses)
         program = components / filename
         program.write_bytes(data)
         program.chmod(0o755)
+        compatibility[filename] = inspect_program(program, platform)
+        if key == "jq":
+            reported = subprocess.check_output([program, "--version"], text=True).strip()
+            if reported != "jq-" + LOCK["versions"]["jq"]:
+                raise ValueError(f"unexpected jq version {reported}")
         manifest[key] = {"version": LOCK["versions"][key], "sha256": digest(data)}
     write_json(components / "manifest.json", manifest)
     write_json(dest / "sources.json", {
         "version": VERSION, "platform": platform, "binarySha256": digest(source.read_bytes()),
-        "assets": assets, "notices": notices,
+        "assets": assets, "notices": notices, "compatibility": compatibility,
     })
     return binary
 
@@ -171,6 +208,8 @@ def package(platform, output):
         for p in files:
             if digest((unpacked / p.relative_to(folder)).read_bytes()) != digest(p.read_bytes()):
                 raise ValueError(f"round-trip mismatch: {p.name}")
+        subprocess.run(["node", ROOT / "scripts/test-client.mjs", unpacked / binary, "--packaged"],
+                       cwd=ROOT, check=True, timeout=180)
         tests = ["test-package", "test-protocol"]
         if windows:
             tests.append("test-staged")
