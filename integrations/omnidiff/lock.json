@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "version": "0.7.0",
+  "platforms": {
+    "macos-aarch64": {
+      "url": "https://github.com/ivankovic/omnidiff/releases/download/v0.7.0/omnidiff-aarch64-apple-darwin.tar.gz",
+      "sha256": "5296c17a82afd08e97bccd6cc1ce5bc1e04b6cda5581f3ddc038b29e51cdc6d9",
+      "binarySha256": "6c82afca33f1f5ded0894e63ccebf45dabe0a27845f03b59c6c0ca2b87738e69"
+    },
+    "linux-aarch64": {
+      "url": "https://github.com/ivankovic/omnidiff/releases/download/v0.7.0/omnidiff-aarch64-unknown-linux-musl.tar.gz",
+      "sha256": "3b5390ccfb198623220e3765fed3ef38e2779a7687501e0dec2e8c6d1cce6a5c",
+      "binarySha256": "865a322be31c78e02a2234842b5beedb2a1c09d1a118d977f382f366ee83214f"
+    },
+    "macos-x86_64": {
+      "url": "https://github.com/ivankovic/omnidiff/releases/download/v0.7.0/omnidiff-x86_64-apple-darwin.tar.gz",
+      "sha256": "a6d4860622f34518bda5f1e9c21a766a74b2b275ffcc4226382e6f710679121f",
+      "binarySha256": "c998207c4c847514be689bcc5aae7c5920c77ab576a6adae4cdf034150d24561"
+    },
+    "windows-x86_64": {
+      "url": "https://github.com/ivankovic/omnidiff/releases/download/v0.7.0/omnidiff-x86_64-pc-windows-msvc.zip",
+      "sha256": "9f2359889a2bd1ac6cee822b62566206f04c1f81092b8ee63806a9114b8f3f38",
+      "binarySha256": "5e5d083082881c37b0f635bd6c26c79dfe87ab77dee1da5fbdea9217aa06c703"
+    },
+    "linux-x86_64": {
+      "url": "https://github.com/ivankovic/omnidiff/releases/download/v0.7.0/omnidiff-x86_64-unknown-linux-musl.tar.gz",
+      "sha256": "5eb2b1d570a3a05c7057944af2a423bdc423319a46fb34f147a22b39bb085b28",
+      "binarySha256": "6dcb90b49ff710ab61508430f3a8dd87332e69df6532cfe816b172374b4e3099"
+    }
+  }
+}

@@ -32,6 +32,8 @@ runanvil exec -- goawk -i csv 'NR > 1 { n += $2 } END { print n }' rows.csv
 
 Windows 还提供原版 `fdfind` 和 `jqfull`，保留已有 `fd`、`jq` 的用法。详见[扩展包](docs/08-可选组件.md)。
 
+如需精确定位代码变更，可[单独接入 OmniDiff](docs/11-结构化差异.md)。安装后使用 `runanvil exec -- omnidiff --json -- before.py after.py`。普通统一格式补丁继续使用 `diff -u`。
+
 ## Agent 接入
 
 ```sh
