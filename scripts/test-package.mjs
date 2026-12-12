@@ -39,6 +39,11 @@ try {
   assert.equal(caps.hostSupervisedExec, windows);
   const registered = new Map(caps.registry.commands.map(item => [item.name, item]));
   assert.equal(registered.size, caps.registry.commands.length);
+  const summary = JSON.parse(invoke(['capabilities', '--compact']));
+  assert.deepEqual(summary.registry.dialects, caps.registry.dialects);
+  const names = Object.values(summary.registry.commandsByBackend).flat().sort();
+  assert.deepEqual(names, caps.registry.commands.filter(c => c.available).map(c => c.name).sort());
+  assert.deepEqual(Object.keys(summary.registry.nativeFastPaths).sort(), ['echo', 'false', 'true']);
   for (const name of ['cat', 'head', 'rg', 'ripgrep', 'fd', 'jq', 'sed', 'awk', 'grep']) {
     assert.equal(registered.get(name)?.available, true, name);
   }

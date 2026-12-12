@@ -155,6 +155,11 @@ async function tests(exe, fixtures) {
     assert.equal(caps.result.maxRequestBytes, FRAME_LIMIT);
     assert.deepEqual(caps.result.outputFormats, ['full', 'compact']);
     if (windows) assert.equal(caps.result.runtime.components.fastsh.configured, true);
+    const grouped = (await client.request('capabilities', 10, { compact: true })).result;
+    assert.deepEqual(grouped.runtime.registry.commandsByBackend.ripgrep, windows ? ['ripgrep'] : ['ripgrep', 'rg']);
+    assert.equal(grouped.executionEnabled, false);
+    assert.equal((await client.request('capabilities', 11, { compact: 'true' })).error.code, -32602);
+    assert.ok(JSON.stringify(grouped).length < JSON.stringify(caps.result).length / 3);
     const disabled = await client.request('execute', 3, { argv: ['echo', 'blocked'] });
     assert.equal(disabled.error.code, -32003);
 
@@ -211,6 +216,12 @@ async function tests(exe, fixtures) {
     assert.deepEqual(list.result.tools.map(tool => tool.name), ['runanvil_capabilities']);
     const caps = receipt(await client.request('tools/call', 2, { name: 'runanvil_capabilities' }));
     assert.equal(caps.executionEnabled, false);
+    const compact = receipt(await client.request('tools/call', 4, {
+      name: 'runanvil_capabilities', arguments: { compact: true },
+    }));
+    assert.ok(compact.runtime.registry.commandsByBackend.ripgrep.includes('ripgrep'));
+    assert.equal(compact.runtime.registry.commands, undefined);
+    assert.equal(compact.executionEnabled, false);
     const blocked = receipt(await client.request('tools/call', 3, {
       name: 'runanvil_run',
       arguments: { argv: ['echo', 'blocked'] },

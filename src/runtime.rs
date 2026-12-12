@@ -158,6 +158,39 @@ impl Runtime {
         })
     }
 
+    /// Group available commands without repeating each provider and origin.
+    pub fn compact_capabilities(&self) -> Value {
+        let mut caps = self.capabilities();
+        let registry = &mut caps["registry"];
+        let mut groups = std::collections::BTreeMap::<String, Vec<String>>::new();
+        let mut native = json!({});
+        if let Value::Array(commands) = registry["commands"].take() {
+            for command in commands {
+                let (Some(name), Some(backend)) =
+                    (command["name"].as_str(), command["backend"].as_str())
+                else {
+                    continue;
+                };
+                if command["available"] == true {
+                    groups
+                        .entry(backend.to_owned())
+                        .or_default()
+                        .push(name.to_owned());
+                }
+                if command["nativeFastPath"].is_string() {
+                    native[name] = command["nativeFastPath"].clone();
+                }
+            }
+        }
+        *registry = json!({
+            "commandsByBackend":groups,
+            "nativeFastPaths":native,
+            "dialects":registry["dialects"].take(),
+            "aliases":registry["aliases"].take()
+        });
+        caps
+    }
+
     pub fn execute(
         &self,
         request: RunRequest,
@@ -174,7 +207,7 @@ impl Runtime {
         self.execute_inner(request, cancel, false, true)
     }
 
-    /// Forward local CLI input to a direct Coreutils invocation.
+    /// Forward local CLI input to a direct external command.
     pub fn execute_with_stdin(
         &self,
         request: RunRequest,
