@@ -109,8 +109,15 @@ fn shell_preserves_syntax_pipelines_and_exit_status_without_components() {
     let failure = run("printf 'error' >&2; exit 23");
     assert_eq!(failure["exitCode"], 23);
     assert_eq!(failure["stderrText"], "error");
-    let syntax = run("if true; then");
-    assert_ne!(syntax["exitCode"], 0);
+    assert_eq!(run("exit 255")["exitCode"], 255);
+    let invalid = "if true; then";
+    let shell = Command::new("/bin/sh")
+        .args(["-c", "--", invalid, "runanvil"])
+        .output()
+        .unwrap();
+    let syntax = run(invalid);
+    assert!(!shell.status.success());
+    assert_eq!(syntax["exitCode"], shell.status.code().unwrap());
     assert!(!syntax["stderrText"].as_str().unwrap().is_empty());
 }
 
