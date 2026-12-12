@@ -47,7 +47,9 @@ runanvil serve mcp
 runanvil --root . serve stdio --allow-execution
 ```
 
-连续任务可复用 [Node.js 常驻客户端](docs/09-常驻客户端.md)，无需安装 npm 包。打开时传 `agent: true` 可在握手中取得命令示例。Linux 和 macOS 需要开放系统脚本时，同时指定 `--allow-scripts`，详见[执行权限](docs/02-接口合同.md)。
+连续任务可复用 [Node.js 常驻客户端](docs/09-常驻客户端.md)，无需安装 npm 包。`executeMany` 可在一个连接内执行最多 64 个独立请求，按输入顺序返回逐条结果。打开时传 `agent: true` 可在握手中取得命令示例。Linux 和 macOS 需要开放系统脚本时，同时指定 `--allow-scripts`，详见[执行权限](docs/02-接口合同.md)。
+
+已有 Git 权限的 Node.js 宿主可以使用 [Git 状态摘要](docs/15-Git状态摘要.md)，将完整的 `git status --porcelain=v1 -z` 输出转换为计数和有限条路径。模块不启动 Git。
 
 默认只允许发现。需要执行的本地客户端显式指定根目录和 `--allow-execution`。原生 stdio 每行一个 JSON 对象，按 ID 读取响应，可发送以下请求。
 
