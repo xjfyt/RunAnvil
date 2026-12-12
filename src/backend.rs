@@ -521,7 +521,7 @@ pub fn capabilities() -> Value {
     let mut registry = base_capabilities();
     let commands = registry["commands"].as_array_mut().expect("command list");
     commands.push(json!({"name":"files","backend":"ripgrep","origin":"RunAnvil",
-        "usage":"files [--ext EXT] [--glob GLOB] [--exclude GLOB] [--sort path|modified] [--] [DIR ...]"}));
+        "usage":"files [--ext EXT] [--glob GLOB] [--exclude GLOB] [--quiet | --sort path|modified] [--] [DIR ...]"}));
     commands.push(
         json!({"name":"processes","backend":"builtin","origin":"RunAnvil",
         "usage":"processes [--name TEXT] [--pid PID] [--limit N] [--json]"}),

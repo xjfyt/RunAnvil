@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 
-const USAGE: &str = "files [--ext EXT]... [--glob NAME]... [--exclude GLOB]... [--hidden] [--no-ignore] [--max-depth N] [--sort path|modified] [--reverse] [--null] [--] [DIR ...]";
+const USAGE: &str = "files [--ext EXT]... [--glob NAME]... [--exclude GLOB]... [--hidden] [--no-ignore] [--max-depth N] [--sort path|modified] [--reverse] [--null] [--quiet] [--] [DIR ...]";
 
 fn directory(path: &str) -> Result<OsString, &'static str> {
     // Keep the same spelling rules even when a request moves between Unix and Windows.
@@ -39,6 +39,7 @@ pub(crate) fn arguments(args: &[String]) -> Result<Vec<OsString>, &'static str> 
     let mut sort = None;
     let mut depth = None;
     let mut reverse = false;
+    let mut quiet = false;
     let mut hidden = false;
     let mut filtered = false;
     let mut positional = false;
@@ -59,6 +60,7 @@ pub(crate) fn arguments(args: &[String]) -> Result<Vec<OsString>, &'static str> 
             "--hidden" => hidden = true,
             "--no-ignore" | "--null" => flags.push(arg.into()),
             "--reverse" => reverse = true,
+            "--quiet" => quiet = true,
             "--sort" if sort.is_none() => {
                 sort = Some(match value()? {
                     key @ ("path" | "modified") => key,
@@ -108,6 +110,16 @@ pub(crate) fn arguments(args: &[String]) -> Result<Vec<OsString>, &'static str> 
         }
     }
 
+    if quiet {
+        // A match can end traversal before ripgrep checks the other roots.
+        if roots.len() > 1 {
+            return Err("files --quiet accepts at most one directory");
+        }
+        if sort.is_some() || reverse || flags.iter().any(|flag| flag == "--null") {
+            return Err("files --quiet cannot be combined with --sort, --reverse or --null");
+        }
+        flags.push("--quiet".into());
+    }
     if filtered {
         flags.push("--type=runanvil".into());
     }
@@ -151,6 +163,41 @@ mod tests {
                 "--"
             ]
         );
+    }
+
+    #[test]
+    fn quiet_walk_uses_the_same_scope_and_filters() {
+        assert_eq!(&plan(&["--quiet"]).unwrap()[5..], ["--quiet", "--"]);
+        let flags = plan(&["--ext", "rs", "src", "--quiet", "--max-depth", "2"]).unwrap();
+        assert_eq!(
+            &flags[5..],
+            [
+                "--type-add=runanvil:*.rs",
+                "--quiet",
+                "--type=runanvil",
+                "--glob=!.*",
+                "--max-depth=2",
+                "--",
+                "src/"
+            ]
+        );
+        assert_eq!(&plan(&["--", "--quiet"]).unwrap()[5..], ["--", "--quiet/"]);
+    }
+
+    #[test]
+    fn quiet_walk_rejects_multiple_roots_and_listing_options() {
+        for args in [
+            &["src", "--quiet", "tests"][..],
+            &["--quiet", "--", "src", "tests"],
+            &["--quiet", "--null"],
+            &["--null", "--quiet"],
+            &["--quiet", "--sort", "modified"],
+            &["--sort", "path", "--quiet"],
+            &["--reverse", "--quiet"],
+            &["-q"],
+        ] {
+            assert!(plan(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

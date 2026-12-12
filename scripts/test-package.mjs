@@ -76,6 +76,18 @@ try {
   assert.equal(run(['grep', '-n', '-F', 'needle', file]), '2:needle\n');
   assert.equal(run(['rg', '-n', '-F', 'needle', file]), '2:needle\n');
   assert.equal(run(['ripgrep', 'missing', file], 1), '');
+  const quiet = ['files', '--quiet', '--ext', 'txt'];
+  assert.equal(run(quiet), '');
+  assert.equal(run([...quiet, '--exclude', '*.txt', '.'], 1), '');
+  const none = JSON.parse(invoke(['exec', '--json', '--', 'files', '--quiet', '--ext', 'absent'], 1));
+  assert.equal(none.exitMeaning, 'noMatch');
+  const missing = JSON.parse(invoke(['exec', '--json', '--', ...quiet, 'missing-dir'], 2));
+  assert.equal(missing.exitMeaning, undefined);
+  assert.equal(missing.stdoutText, '');
+  assert.ok(missing.stderrText);
+  for (const invalid of [['--null'], ['--sort', 'path'], ['--reverse'], ['.', '.']]) {
+    invoke(['exec', '--', ...quiet, ...invalid], 125);
+  }
   const matches = run(['ripgrep', '--no-config', '--json', '-F', 'needle', file])
     .trim().split(/\r?\n/).map(line => JSON.parse(line));
   const hit = matches.find(item => item.type === 'match').data;
