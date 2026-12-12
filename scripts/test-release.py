@@ -4,6 +4,7 @@ import tempfile
 import unittest
 
 from package import LOCK, VERSION
+from extras import LOCK as EXTRAS
 from release import RUNNERS, matrix, validate, verify
 
 
@@ -20,8 +21,13 @@ class ReleaseTest(unittest.TestCase):
     def test_matrix(self):
         self.assertEqual(len(matrix("all")["include"]), 6)
         self.assertEqual(set(LOCK["platforms"]), set(RUNNERS))
+        self.assertEqual(set(EXTRAS["platforms"]), set(RUNNERS))
         for platform in RUNNERS:
             self.assertEqual(len(matrix(platform)["include"]), 1)
+            commands = {"goawk", "astgrep"}
+            if platform.startswith("windows-"):
+                commands.update(["fdfind", "jqfull"])
+            self.assertEqual(set(EXTRAS["platforms"][platform]), commands)
         with self.assertRaises(ValueError):
             matrix("missing")
 
@@ -30,13 +36,19 @@ class ReleaseTest(unittest.TestCase):
             root = Path(folder)
             for platform in RUNNERS:
                 ext = ".zip" if platform.startswith("windows-") else ".tar.gz"
-                file = root / f"runanvil-{VERSION}-{platform}{ext}"
-                data = file.name.encode()
-                file.write_bytes(data)
-                (root / (file.name + ".sha256")).write_text(
-                    f"{hashlib.sha256(data).hexdigest()}  {file.name}\n", encoding="utf8")
+                for name in ["runanvil", "runanvil-extras"]:
+                    file = root / f"{name}-{VERSION}-{platform}{ext}"
+                    data = file.name.encode()
+                    file.write_bytes(data)
+                    (root / (file.name + ".sha256")).write_text(
+                        f"{hashlib.sha256(data).hexdigest()}  {file.name}\n", encoding="utf8")
             verify(root)
-            self.assertEqual(len((root / "SHA256SUMS").read_text().splitlines()), 6)
+            self.assertEqual(len((root / "SHA256SUMS").read_text().splitlines()), 12)
+            unexpected = root / "other.zip"
+            unexpected.touch()
+            with self.assertRaises(ValueError):
+                verify(root)
+            unexpected.unlink()
             file.write_bytes(b"damaged")
             with self.assertRaises(ValueError):
                 verify(root)

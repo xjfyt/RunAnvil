@@ -26,6 +26,8 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 scripts/test-release.py
+      - run: python3 scripts/test-compat.py
+      - run: python3 scripts/test-sign-release.py
       - id: plan
         env:
           BUILD_TARGET: ${{ inputs.target }}
@@ -54,12 +56,26 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        if: matrix.platform == 'windows-aarch64'
+        with:
+          go-version: '1.27.5'
+          cache: false
       - run: rustup show active-toolchain
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: cargo build --release --locked
+      - if: runner.os != 'Linux'
+        run: cargo build --release --locked
+      - if: runner.os == 'Linux'
+        run: |
+          target="$(uname -m)-unknown-linux-musl"
+          rustup target add "$target"
+          cargo build --release --locked --target "$target"
       - run: python scripts/package.py ${{ matrix.platform }}
+      - run: python scripts/extras.py ${{ matrix.platform }}
+      - if: runner.os == 'Linux'
+        run: bash scripts/test-linux.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runanvil-${{ matrix.platform }}
@@ -88,6 +104,11 @@ jobs:
           merge-multiple: true
           path: dist
       - run: python3 scripts/release.py --verify dist
+      - name: Sign and verify checksums when configured
+        env:
+          RUNANVIL_SIGNING_KEY: ${{ secrets.RUNANVIL_SIGNING_KEY }}
+          RUNANVIL_VERIFY_KEY: ${{ vars.RUNANVIL_VERIFY_KEY }}
+        run: python3 scripts/sign_release.py dist/SHA256SUMS
       - name: Publish verified archives
         env:
           GH_TOKEN: ${{ github.token }}
@@ -96,6 +117,12 @@ jobs:
           set -euo pipefail
           opts=()
           if [[ "$PRERELEASE" == true ]]; then opts+=(--prerelease); fi
+          files=(dist/*.zip dist/*.tar.gz dist/SHA256SUMS)
+          status="Checksums are unsigned."
+          if [[ -f dist/SHA256SUMS.sig ]]; then
+            files+=(dist/SHA256SUMS.sig)
+            status="Verify SHA256SUMS.sig with your trusted Ed25519 public key."
+          fi
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "RunAnvil $GITHUB_REF_NAME" \
-            --notes "Native builds tested after extraction. Verify each archive against SHA256SUMS. Binaries are unsigned." \
-            "${opts[@]}" dist/*.zip dist/*.tar.gz dist/SHA256SUMS
+            --notes "Download the base package for your platform. Optionally unpack the matching extras archive beside components/. Both were tested after extraction. Check the archives against SHA256SUMS. $status No publisher OS code signing." \
+            "${opts[@]}" "${files[@]}"
