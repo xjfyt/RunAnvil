@@ -1,4 +1,5 @@
 mod process_list;
+mod smart_diff;
 mod text_tools;
 
 use std::io::{self, Write};
@@ -110,6 +111,13 @@ fn main() {
             .map(|s| s.into_string())
             .collect();
         let result = match args.as_deref() {
+            Ok([cmd, rest @ ..]) if cmd == "smart-diff" => {
+                let code = smart_diff::run(rest).unwrap_or_else(|error| {
+                    let _ = writeln!(io::stderr().lock(), "diff --smart: {error}");
+                    2
+                });
+                std::process::exit(code);
+            }
             Ok([cmd, rest @ ..]) if cmd == "processes" => process_list::run(rest),
             Ok([cmd, rest @ ..]) if matches!(cmd.as_str(), "slice" | "compact") => {
                 text_tools::run(cmd, rest)

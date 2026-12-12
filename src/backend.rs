@@ -254,6 +254,19 @@ fn plan_argv(mut argv: Vec<String>) -> Result<Plan, PlanError> {
         });
     }
 
+    if name == "diff" && args.first().is_some_and(|flag| flag == "--smart") {
+        let files = &args[1..];
+        let explicit = files.first().is_some_and(|arg| arg == "--");
+        let files = if explicit { &files[1..] } else { files };
+        if files.len() != 2
+            || files
+                .iter()
+                .any(|s| s.is_empty() || s == "-" || (!explicit && s.starts_with('-')))
+        {
+            return Err(PlanError::invalid("diff --smart [--] BEFORE AFTER"));
+        }
+        return Ok(worker_plan("smart-diff", files));
+    }
     if name == "omnidiff" {
         return omnidiff_plan(args);
     }

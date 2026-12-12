@@ -271,6 +271,8 @@ impl Runtime {
     pub fn capabilities(&self) -> Value {
         let components = self.components.capabilities();
         let mut registry = backend::capabilities();
+        // Independent of the ordinary diff command and any optional provider.
+        registry["smartDiff"] = json!(self.worker.is_some());
         if let Some(commands) = registry["commands"].as_array_mut() {
             for command in commands {
                 if let Some(id) = command["backend"].as_str()
@@ -331,6 +333,7 @@ impl Runtime {
         }
         *registry = json!({
             "commandsByBackend":groups,
+            "smartDiff":registry["smartDiff"].take(),
             "nativeFastPaths":native,
             "dialects":registry["dialects"].take(),
             "aliases":registry["aliases"].take()

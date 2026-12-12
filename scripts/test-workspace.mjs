@@ -101,6 +101,27 @@ try {
     assert.equal(run(['fdfind', '--glob', 'before.txt']).stdoutText.trim(), 'before.txt');
   }
 
+  const smart = ['diff', '--smart'];
+  assert.equal(run([...smart, 'before.txt', 'before.txt']).stdoutText, '');
+  const change = run([...smart, 'before.txt', 'after.txt'], 1);
+  assert.equal(change.backend, 'builtin');
+  assert.equal(change.exitMeaning, 'different');
+  assert.equal(change.stdoutText, 'change 2:1 "two" -> 2:1 "other"\n');
+  fs.writeFileSync(path.join(root, '-old.txt'), 'A\nB\nC\n');
+  fs.writeFileSync(path.join(root, '移动.txt'), 'B\nC\nA\n');
+  const moved = run([...smart, '--', '-old.txt', '移动.txt'], 1);
+  assert.equal(moved.stdoutText, 'move 1 -> 3 "A"\n');
+  fs.writeFileSync(path.join(root, 'binary'), new Uint8Array([97, 0, 98]));
+  for (const name of ['binary', 'missing.txt', '../before.txt', 'src']) {
+    const problem = run([...smart, 'before.txt', name], 2);
+    assert.equal(problem.stdoutText, '');
+    assert.ok(problem.stderrText.includes('diff --smart:'));
+    assert.equal(problem.exitMeaning, undefined);
+  }
+  for (const args of [['a'], ['--json', 'a'], ['a', 'b', 'c'], ['-', 'b']]) {
+    invoke(['exec', '--', ...smart, ...args], 125);
+  }
+
   const refused = invoke(['exec', '--json', '--', ...comparison], 125);
   assert.equal(refused.stdout, '');
   const failure = JSON.parse(refused.stderr);
