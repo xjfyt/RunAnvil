@@ -106,6 +106,12 @@ impl Connection {
         self.allow_execution && self.runtime.scripts_enabled()
     }
 
+    fn agent_handshake(&self) -> Value {
+        let mut runtime = self.runtime.agent_capabilities();
+        runtime["fallbackEnabled"] = json!(self.runtime.fallback_enabled());
+        self.session_capabilities(runtime, self.scripts_enabled())
+    }
+
     fn capabilities(&self, compact: bool) -> Value {
         let mut runtime = if compact {
             self.runtime.compact_capabilities()
@@ -117,6 +123,10 @@ impl Connection {
             runtime["registry"]["dialects"] = json!(["argv"]);
             runtime["registry"].as_object_mut().unwrap().remove("posix");
         }
+        self.session_capabilities(runtime, scripts_enabled)
+    }
+
+    fn session_capabilities(&self, runtime: Value, scripts_enabled: bool) -> Value {
         json!({
             "runtime": runtime,
             "executionEnabled": self.allow_execution,
@@ -523,10 +533,20 @@ fn handle_request(
         if handshake.initialized {
             return connection.send(error(Some(&id), -32600, "already initialized", None));
         }
-        let caps = if connection.protocol == Protocol::Mcp {
-            Value::Null
-        } else {
-            connection.capabilities(false)
+        let caps = match connection.protocol {
+            Protocol::Mcp => Value::Null,
+            Protocol::JsonRpc => match params.get("agent") {
+                Some(Value::Bool(true)) => connection.agent_handshake(),
+                Some(Value::Bool(false)) | None => connection.capabilities(false),
+                _ => {
+                    return connection.send(error(
+                        Some(&id),
+                        -32602,
+                        "expected boolean agent",
+                        None,
+                    ));
+                }
+            },
         };
         return match initialize(connection.protocol, &params, caps) {
             Some(reply) => {

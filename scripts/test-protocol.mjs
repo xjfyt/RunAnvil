@@ -155,6 +155,7 @@ async function tests(exe, fixtures) {
     assert.equal(init.result.capabilities.executionEnabled, false);
     assert.equal(init.result.capabilities.scriptsEnabled, false);
     const caps = await client.request('capabilities', 2);
+    assert.deepEqual(init.result.capabilities, caps.result);
     assert.equal(caps.result.maxRequestBytes, FRAME_LIMIT);
     assert.deepEqual(caps.result.outputFormats, ['full', 'compact']);
     if (windows) assert.equal(caps.result.runtime.components.fastsh.configured, true);
@@ -183,9 +184,33 @@ async function tests(exe, fixtures) {
     await client.expectEnd();
   });
 
+  await scenario('stdio agent handshake preserves session limits and authorization', 'stdio', false, async client => {
+    for (const agent of ['true', 1, null]) {
+      assert.equal((await client.request('initialize', 1, { protocolVersion: 1, agent })).error.code, -32602);
+    }
+    const reply = await client.request('initialize', 2, { protocolVersion: 1, agent: true });
+    const { runtime, ...session } = reply.result.capabilities;
+    const { runtime: full, ...expected } = (await client.request('capabilities', 3)).result;
+    assert.deepEqual(session, expected);
+    assert.equal(session.executionEnabled, false);
+    assert.equal(session.scriptsEnabled, false);
+    assert.equal(runtime.fallbackEnabled, false);
+    assert.equal(runtime.components, undefined);
+    assert.equal(runtime.registry, undefined);
+    assert.ok(full.registry.commands.length > 6);
+    assert.ok(Buffer.byteLength(JSON.stringify(reply)) < 1024);
+    assert.equal((await client.request('execute', 4, { argv: ['echo', 'blocked'] })).error.code, -32003);
+  });
+
   await scenario('copy agent examples directly into argv', 'stdio', true, async (client, root) => {
+    const init = await client.request('initialize', 'init', { protocolVersion: 1, agent: true });
+    const { runtime, executionEnabled, scriptsEnabled } = init.result.capabilities;
+    assert.equal(executionEnabled, true);
+    assert.equal(scriptsEnabled, windows);
     const view = (await client.request('capabilities', 'examples', { agent: true })).result;
     assert.equal(view.executionEnabled, true);
+    const { executionEnabled: _, ...examples } = view;
+    assert.deepEqual(runtime, { ...examples, fallbackEnabled: true });
     assert.equal(view.examples.length, 6);
     assert.ok(Buffer.byteLength(JSON.stringify(view)) < 512);
     await fs.mkdir(path.join(root, 'src'));
@@ -201,7 +226,7 @@ async function tests(exe, fixtures) {
       assert.equal(result.exitMeaning, name === 'diff' ? 'different' : undefined);
       assert.ok(result.captureComplete && !result.stdoutTruncated && result.stdoutText, name);
     }
-  });
+  }, { fallback: true });
 
   await scenario('stdio compact output and byte budgets', 'stdio', true, async (client, root) => {
     const caps = (await client.request('capabilities', 'caps')).result;

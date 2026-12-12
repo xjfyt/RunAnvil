@@ -75,15 +75,23 @@ function validateReceipt(value, format) {
     && stream('stdout') && stream('stderr');
 }
 
+function agentView(view) {
+  if (view?.schemaVersion !== 1 || view.executionEnabled !== true || !Array.isArray(view.examples)) {
+    throw new RunAnvilError('incompatible', 'runtime does not support agent examples', true);
+  }
+  return view;
+}
+
 /**
  * Open one local execution session. Call close() in finally, or use await using.
  * Paths must be absolute. Keep sessions separate across trust boundaries.
  */
 export async function openRunAnvil({
   executable, root, allowScripts = false, allowFallback = false, concurrency = 4, maxQueue = 32,
-  startupTimeoutMs = 10_000,
+  startupTimeoutMs = 10_000, agent = false,
 }) {
   if (!isAbsolute(executable) || !isAbsolute(root)) throw new TypeError('absolute paths required');
+  if (typeof agent !== 'boolean') throw new TypeError('agent must be boolean');
   if (typeof allowFallback !== 'boolean') throw new TypeError('allowFallback must be boolean');
   if (typeof allowScripts !== 'boolean') throw new TypeError('allowScripts must be boolean');
   integer(concurrency, 1, 4, 'concurrency');
@@ -147,9 +155,13 @@ export async function openRunAnvil({
     }
   }
 
-  function request(method, params, deadlineMs, signal) {
+  function checkSession(signal) {
     if (stopped) throw new RunAnvilError('closed', 'client is closed');
     if (signal?.aborted) throw new RunAnvilError('aborted', 'request aborted');
+  }
+
+  function request(method, params, deadlineMs, signal) {
+    checkSession(signal);
     const queued = method === 'execute' || method === 'capabilities';
     if (queued && (blocked || pending.size >= concurrency) && waiting.length >= maxQueue) {
       throw new RunAnvilError('queue_full', 'client queue is full');
@@ -225,9 +237,11 @@ export async function openRunAnvil({
     return closed.promise;
   };
 
-  let init;
+  let init, agentSnapshot;
   try {
-    init = await request('initialize', { protocolVersion: 1 }, startupTimeoutMs);
+    const params = { protocolVersion: 1 };
+    if (agent) params.agent = true;
+    init = await request('initialize', params, startupTimeoutMs);
     const caps = init?.capabilities;
     if (init?.protocolVersion !== 1 || init.serverInfo?.name !== 'RunAnvil'
       || (allowFallback && caps?.runtime?.fallbackEnabled !== true)
@@ -240,6 +254,13 @@ export async function openRunAnvil({
     }
     concurrency = Math.min(concurrency, caps.maxConcurrentRequests);
     maxBytes = Math.min(maxBytes, caps.maxRequestBytes);
+    // Older servers ignore agent and send their full registry. Keep live discovery there.
+    if (agent && caps.runtime?.examples !== undefined) {
+      const { schemaVersion, examples, exit1, limits } = caps.runtime;
+      agentSnapshot = structuredClone(agentView({
+        schemaVersion, examples, exit1, limits, executionEnabled: caps.executionEnabled,
+      }));
+    }
     if (stopped) throw new RunAnvilError('disconnected', 'runtime ended during startup');
   } catch (error) {
     await close();
@@ -269,11 +290,11 @@ export async function openRunAnvil({
   async function agentCapabilities({ signal, deadlineMs = 10_000 } = {}) {
     if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('expected AbortSignal');
     integer(deadlineMs, 1, 600_000, 'deadlineMs');
-    const view = await request('capabilities', { agent: true }, deadlineMs, signal);
-    if (view?.schemaVersion !== 1 || view.executionEnabled !== true || !Array.isArray(view.examples)) {
-      throw new RunAnvilError('incompatible', 'runtime does not support agent examples', true);
+    if (agentSnapshot) {
+      checkSession(signal);
+      return structuredClone(agentSnapshot);
     }
-    return view;
+    return agentView(await request('capabilities', { agent: true }, deadlineMs, signal));
   }
   return {
     pid: proc.pid, serverInfo: init.serverInfo, capabilities: init.capabilities,
