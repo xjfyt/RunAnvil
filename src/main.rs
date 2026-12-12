@@ -91,6 +91,8 @@ enum Dialect {
 enum ServeProtocol {
     Stdio,
     Mcp,
+    /// Exclusive workspace reader for a trusted 64-bit Windows host Job.
+    Supervised,
 }
 
 #[derive(clap::Args)]
@@ -234,6 +236,23 @@ fn dispatch(
             #[cfg(unix)]
             allow_scripts,
         } => {
+            let mode = match protocol {
+                ServeProtocol::Stdio => Protocol::JsonRpc,
+                ServeProtocol::Mcp => Protocol::Mcp,
+                ServeProtocol::Supervised => {
+                    if !allow_execution || allow_fallback {
+                        return Err(
+                            "serve supervised requires --allow-execution without --allow-fallback"
+                                .into(),
+                        );
+                    }
+                    #[cfg(unix)]
+                    if allow_scripts {
+                        return Err("serve supervised does not accept --allow-scripts".into());
+                    }
+                    return runanvil::supervised::serve(components, root.as_deref(), &executable);
+                }
+            };
             let runtime = open()?;
             let runtime = if allow_fallback {
                 runtime.with_fallback()
@@ -245,10 +264,6 @@ fn dispatch(
                 runtime.with_posix_scripts()
             } else {
                 runtime
-            };
-            let mode = match protocol {
-                ServeProtocol::Stdio => Protocol::JsonRpc,
-                ServeProtocol::Mcp => Protocol::Mcp,
             };
             protocol::serve(Arc::new(runtime), mode, allow_execution)?;
             Ok(0)

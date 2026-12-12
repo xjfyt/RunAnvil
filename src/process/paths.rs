@@ -66,45 +66,92 @@ impl PathCapture {
     }
 }
 
-// The raw Windows host protocol has no "more" metadata. Stop at the Nth
+// The two Windows host protocols have no "more" metadata. Stop at the Nth
 // delimiter without requesting another record or buffering the entire result.
+#[cfg(any(test, all(windows, target_pointer_width = "64")))]
+pub(super) struct PathForwarder {
+    remaining: usize,
+    null: bool,
+    path: Vec<u8>,
+}
+
+#[cfg(any(test, all(windows, target_pointer_width = "64")))]
+impl PathForwarder {
+    pub(super) fn new((remaining, null): (usize, bool)) -> Self {
+        Self {
+            remaining,
+            null,
+            path: Vec::new(),
+        }
+    }
+
+    pub(super) fn done(&self) -> bool {
+        self.remaining == 0
+    }
+
+    pub(super) fn push(
+        &mut self,
+        bytes: &[u8],
+        mut emit: impl FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<usize> {
+        use std::io::{self, ErrorKind};
+        const MAX_PATH_BYTES: usize = 128 * 1024;
+        let mut consumed = 0;
+        for part in bytes.split_inclusive(|&b| b == 0) {
+            if self.done() {
+                break;
+            }
+            let terminated = part.ends_with(&[0]);
+            if self.path.len() + part.len() > MAX_PATH_BYTES + usize::from(terminated) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "file path exceeds 128 KiB",
+                ));
+            }
+            self.path.extend_from_slice(part);
+            consumed += part.len();
+            if terminated {
+                if self.path.len() == 1 {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "empty file path"));
+                }
+                if !self.null {
+                    *self.path.last_mut().unwrap() = b'\n';
+                }
+                emit(&self.path)?;
+                self.path.clear();
+                self.remaining -= 1;
+            }
+        }
+        Ok(consumed)
+    }
+
+    pub(super) fn finish(&self) -> std::io::Result<()> {
+        if !self.path.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "incomplete file path",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(any(test, all(windows, target_pointer_width = "64")))]
 pub(super) fn forward(
     mut input: impl std::io::BufRead,
     mut output: impl std::io::Write,
-    (count, null): (usize, bool),
+    limit: (usize, bool),
 ) -> std::io::Result<()> {
-    use std::io::{self, BufRead, Read};
-    const MAX_PATH_BYTES: usize = 128 * 1024;
-    let mut path = Vec::new();
-    for _ in 0..count {
-        path.clear();
-        let size = input
-            .by_ref()
-            .take((MAX_PATH_BYTES + 1) as u64)
-            .read_until(0, &mut path)?;
-        if size == 0 {
+    let mut paths = PathForwarder::new(limit);
+    while !paths.done() {
+        let bytes = input.fill_buf()?;
+        if bytes.is_empty() {
             break;
         }
-        if path.last() != Some(&0) {
-            return Err(if size > MAX_PATH_BYTES {
-                io::Error::new(io::ErrorKind::InvalidData, "file path exceeds 128 KiB")
-            } else {
-                io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete file path")
-            });
-        }
-        if size == 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "empty file path",
-            ));
-        }
-        if !null {
-            path[size - 1] = b'\n';
-        }
-        output.write_all(&path)?;
+        let consumed = paths.push(bytes, |path| output.write_all(path))?;
+        input.consume(consumed);
     }
-    Ok(())
+    paths.finish()
 }
 
 #[cfg(test)]

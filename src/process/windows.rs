@@ -125,38 +125,52 @@ pub(super) fn execute_host_supervised(
     bundle_dir: Option<&Path>,
     fastsh_root: Option<&Path>,
     file_limit: Option<(usize, bool)>,
+    stream: Option<&mut StreamSink<'_>>,
 ) -> io::Result<u32> {
     let stdin = stdin_handle(false)?;
+    let environment = environment_block(bundle_dir, fastsh_root)?;
+    let launch = |stdout: &OwnedHandle, stderr: &OwnedHandle| {
+        let (process, primary) =
+            spawn_suspended(program, args, cwd, &environment, [&stdin, stdout, stderr])?;
+        let start = in_job(process.as_raw_handle()).and_then(|assigned| {
+            require_job_membership(assigned, "backend did not inherit a Windows Job")?;
+            resume(&primary)
+        });
+        if let Err(error) = start {
+            // A rejected child is still suspended and may not belong to the host's job.
+            if unsafe { TerminateProcess(process.as_raw_handle(), 1) } != 0 {
+                unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) };
+            }
+            return Err(error);
+        }
+        Ok(process)
+    };
+    if let Some(stream) = stream {
+        // Neither the protocol input nor its output can reach the backend.
+        let (stdout, out_writer) = Pipe::new()?;
+        let (stderr, err_writer) = Pipe::new()?;
+        let process = launch(&out_writer, &err_writer)?;
+        drop((out_writer, err_writer, stdin));
+        let forwarded = stream_output(&process, stdout, stderr, file_limit, stream);
+        // A transport failure makes the result indeterminate. Never report a
+        // nominal success or reuse the session after losing either stream.
+        if forwarded.is_err() {
+            unsafe { TerminateProcess(process.as_raw_handle(), 125) };
+        }
+        return wait_host(&process, forwarded);
+    }
     let stdout = duplicate_std_handle(STD_OUTPUT_HANDLE)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "host stdout is unavailable"))?;
     let stderr = duplicate_std_handle(STD_ERROR_HANDLE)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "host stderr is unavailable"))?;
-    let environment = environment_block(bundle_dir, fastsh_root)?;
     // All ordinary commands inherit the host handles directly. A limited
     // listing alone needs a reader to forward complete path records.
     let relay = file_limit
         .map(|limit| Pipe::new().map(|(reader, writer)| (reader, writer, limit)))
         .transpose()?;
     let child_stdout = relay.as_ref().map_or(&stdout, |(_, writer, _)| writer);
-    let (process, primary) = spawn_suspended(
-        program,
-        args,
-        cwd,
-        &environment,
-        [&stdin, child_stdout, &stderr],
-    )?;
-    let start = in_job(process.as_raw_handle()).and_then(|assigned| {
-        require_job_membership(assigned, "backend did not inherit a Windows Job")?;
-        resume(&primary)
-    });
-    if let Err(error) = start {
-        // A rejected child is still suspended and may not belong to the host's job.
-        if unsafe { TerminateProcess(process.as_raw_handle(), 1) } != 0 {
-            unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) };
-        }
-        return Err(error);
-    }
-    drop((primary, stdin, stderr));
+    let process = launch(child_stdout, &stderr)?;
+    drop((stdin, stderr));
     let forwarded = if let Some((reader, writer, limit)) = relay {
         // Close our copy before reading so a short listing can reach EOF.
         drop(writer);
@@ -165,13 +179,71 @@ pub(super) fn execute_host_supervised(
         drop(stdout);
         Ok(())
     };
+    wait_host(&process, forwarded)
+}
+
+#[cfg(target_pointer_width = "64")]
+fn wait_host(process: &OwnedHandle, forwarded: io::Result<()>) -> io::Result<u32> {
     // The reader has closed on success, limit or error. Always reap the
     // backend, keeping the host Job in charge of cancellation and deadlines.
     if unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
         return Err(io::Error::last_os_error());
     }
     forwarded?;
-    exit_code(&process)
+    exit_code(process)
+}
+
+#[cfg(target_pointer_width = "64")]
+fn stream_output(
+    process: &OwnedHandle,
+    stdout: Pipe,
+    stderr: Pipe,
+    limit: Option<(usize, bool)>,
+    stream: &mut StreamSink<'_>,
+) -> io::Result<()> {
+    let mut paths = limit.map(paths::PathForwarder::new);
+    let mut pipes = [("stdout", Some(stdout)), ("stderr", Some(stderr))];
+    let mut buffer = [0; 8192];
+    let mut exited = false;
+    while pipes.iter().any(|(_, pipe)| pipe.is_some()) {
+        let mut progressed = false;
+        // Drain fairly so a full stderr pipe cannot block a stdout producer.
+        for (name, slot) in &mut pipes {
+            let Some(pipe) = slot else { continue };
+            let Some(n) = pipe.read_available(&mut buffer)? else {
+                continue;
+            };
+            progressed = true;
+            if n == 0 {
+                slot.take();
+            } else if *name == "stdout"
+                && let Some(paths) = &mut paths
+            {
+                paths.push(&buffer[..n], |path| stream("stdout", path))?;
+                if paths.done() {
+                    // Stop reading at N. Still drain stderr and wait for rg's actual status.
+                    slot.take();
+                }
+            } else {
+                stream(name, &buffer[..n])?;
+            }
+        }
+        if !progressed {
+            if exited {
+                std::thread::sleep(POLL_INTERVAL);
+            } else {
+                // Wake immediately on short commands. The host owns the overall deadline.
+                match unsafe {
+                    WaitForSingleObject(process.as_raw_handle(), POLL_INTERVAL.as_millis() as u32)
+                } {
+                    WAIT_OBJECT_0 => exited = true,
+                    WAIT_TIMEOUT => (),
+                    _ => return Err(io::Error::last_os_error()),
+                }
+            }
+        }
+    }
+    paths.map_or(Ok(()), |paths| paths.finish())
 }
 
 #[cfg(target_pointer_width = "64")]
