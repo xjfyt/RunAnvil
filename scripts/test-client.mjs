@@ -53,12 +53,39 @@ async function tests(open, executable, root) {
     assert.equal((await active).termination, 'timedOut');
     assert.deepEqual(await client.agentCapabilities(), agent);
   });
+  await scenario('agent handshake serves isolated examples without a request slot', async () => {
+    await using client = await connect({
+      agent: true, allowScripts: true, allowFallback: true, concurrency: 1, maxQueue: 0,
+    });
+    const { runtime, scriptsEnabled } = client.capabilities;
+    assert.equal(scriptsEnabled, true);
+    assert.equal(runtime.registry, undefined);
+    assert.equal(runtime.fallbackEnabled, true);
+    const reference = structuredClone(await client.agentCapabilities());
+    assert.equal(reference.examples.length, 6);
+    assert.equal(reference.fallbackEnabled, undefined);
+    runtime.examples[0].argv[0] = 'changed';
+    runtime.limits.maxTimeoutMs = -1;
+    const active = client.execute({ ...slow, timeoutMs: 250 });
+    const first = await client.agentCapabilities();
+    assert.deepEqual(first, reference);
+    first.examples[0].argv.length = 0;
+    first.exit1.diff = 'changed';
+    assert.deepEqual(await client.agentCapabilities(), reference);
+    await assert.rejects(client.agentCapabilities({ signal: AbortSignal.abort() }), { code: 'aborted', sent: false });
+    await assert.rejects(client.agentCapabilities({ deadlineMs: 0 }), RangeError);
+    assert.equal((await active).termination, 'timedOut');
+    assert.equal((await client.execute({ script: "printf '%s' ok" })).stdout, 'ok');
+    await client.close();
+    await assert.rejects(client.agentCapabilities(), { code: 'closed', sent: false });
+  });
   await scenario('trusted paths, bounded options and startup failure', async () => {
     await assert.rejects(connect({ executable: 'runanvil' }), TypeError);
     await assert.rejects(connect({ root: '.' }), TypeError);
     await assert.rejects(connect({ executable: path.join(root, 'missing') }), { code: 'disconnected' });
     await assert.rejects(connect({ concurrency: 5 }), RangeError);
     await assert.rejects(connect({ maxQueue: -1 }), RangeError);
+    await assert.rejects(connect({ agent: 'true' }), TypeError);
   });
   await scenario('one worker, concurrent calls, nonzero exits and protocol errors', async () => {
     await using client = await connect();
@@ -173,6 +200,13 @@ async function tests(open, executable, root) {
       const results = await Promise.all(['一', '二'].map(text => client.execute(echo(text))));
       assert.deepEqual(results.map(r => r.stdout), ['一', '二']);
     }));
+  await scenario('older server ignores agent at startup and answers discovery on demand', () =>
+    peer('legacy-agent', async () => {
+      await using client = await connect({ agent: true });
+      assert.ok(client.capabilities.runtime.registry);
+      const view = await client.agentCapabilities();
+      assert.deepEqual(view.examples, [{ argv: ['echo', 'legacy'] }]);
+    }));
   await scenario('no write during backpressure, queue expiry and drain recovery', () =>
     peer('pressure', async spawns => {
       await using client = await connect({ maxQueue: 1 });
@@ -201,6 +235,7 @@ async function tests(open, executable, root) {
   }
   await scenario('incompatible handshake and stalled startup', async () => {
     await peer('incompatible', () => assert.rejects(connect(), { code: 'incompatible' }));
+    await peer('bad-agent', () => assert.rejects(connect({ agent: true }), { code: 'incompatible', sent: true }));
     await peer('stalled', () => assert.rejects(connect({ startupTimeoutMs: 120 }), { code: 'deadline_exceeded' }));
   });
   await scenario('cancel acknowledgement alone does not release the slot', () =>
@@ -224,13 +259,21 @@ async function fixture(mode) {
     const { id, method, params } = JSON.parse(line);
     const frame = result => JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n';
     if (method === 'initialize') {
+      if (mode === 'legacy-agent' || mode === 'bad-agent') assert.deepEqual(params, { protocolVersion: 1, agent: true });
+      else assert.deepEqual(params, { protocolVersion: 1 });
       if (mode !== 'stalled') process.stdout.write(frame({
         protocolVersion: 1, serverInfo: { name: 'RunAnvil' },
         capabilities: {
           executionEnabled: mode !== 'incompatible', outputFormats: ['compact'],
           maxConcurrentRequests: 4, maxRequestBytes: 65536,
+          runtime: mode === 'bad-agent' ? { schemaVersion: 1, examples: null } : { registry: { commands: [] } },
         },
       }));
+      continue;
+    }
+    if (method === 'capabilities' && mode === 'legacy-agent') {
+      assert.deepEqual(params, { agent: true });
+      process.stdout.write(frame({ schemaVersion: 1, executionEnabled: true, examples: [{ argv: ['echo', 'legacy'] }] }));
       continue;
     }
     if (method === 'cancel') {

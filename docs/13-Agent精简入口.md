@@ -23,9 +23,11 @@ runanvil capabilities --agent
 | --- | --- |
 | 原生 stdio | `{"jsonrpc":"2.0","id":1,"method":"capabilities","params":{"agent":true}}` |
 | MCP | 调用 `runanvil_capabilities`，参数为 `{"agent":true}`，从首个文本内容解析 JSON |
-| Node.js | `const view = await client.agentCapabilities()`，原握手与 `client.capabilities` 保留完整信息 |
+| Node.js | `const view = await client.agentCapabilities()`，默认握手包含完整信息 |
 
-Node.js 的查询和命令共用队列、并发名额和断连处理。可传 `{signal, deadlineMs}`，总等待默认 10 秒。取消已发出的发现请求时，客户端等原回复回收名额。3 秒内未收到会结束连接。
+只需上述示例时，原生 stdio 可直接用 `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"agent":true}}`。从 `result.capabilities.runtime` 取示例，从 `result.capabilities.executionEnabled` 判断执行权限。Node.js 用 `openRunAnvil({ executable, root, agent: true })`，随后 `agentCapabilities()` 在当前会话内返回握手快照的独立副本，无需再发请求。若旧服务返回完整命令表，客户端仍发起原有查询。
+
+默认模式下 Node.js 的查询和命令共用队列、并发名额和断连处理。可传 `{signal, deadlineMs}`，总等待默认 10 秒。取消已发出的发现请求时，客户端等原回复回收名额。3 秒内未收到会结束连接。
 
 ## 读取结果
 

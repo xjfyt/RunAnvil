@@ -220,6 +220,10 @@ impl Runtime {
         self
     }
 
+    pub(crate) fn fallback_enabled(&self) -> bool {
+        self.allow_fallback
+    }
+
     /// Single-command CLI verifies only the selected alternative, if needed.
     pub fn with_cli_fallback(
         mut self,
