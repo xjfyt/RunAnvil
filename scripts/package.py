@@ -214,7 +214,11 @@ def package(platform, output):
                 raise ValueError(f"round-trip mismatch: {p.name}")
         subprocess.run(["node", ROOT / "scripts/test-client.mjs", unpacked / binary, "--packaged"],
                        cwd=ROOT, check=True, timeout=180)
-        tests = ["test-package", "test-protocol", "test-workspace", "test-git-status"]
+        # Only local fixtures run during packaging. Never call Codex or assert timings here.
+        for bench in ["bench-resident.mjs", "bench-agent-navigation.mjs"]:
+            subprocess.run(["node", ROOT / "scripts" / bench, unpacked / binary, "--smoke"],
+                           cwd=ROOT, check=True, timeout=120)
+        tests = ["test-package", "test-protocol", "test-workspace", "test-git-status", "test-resident"]
         if windows:
             # Only the extracted distribution provides a verified ripgrep next to the CLI.
             subprocess.run(["cargo", "test", "--locked", "--test", "host_supervision_cli",
