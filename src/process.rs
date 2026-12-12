@@ -209,6 +209,8 @@ pub(crate) fn require_host_supervision() -> io::Result<()> {
     ))
 }
 
+pub(crate) type StreamSink<'a> = dyn FnMut(&'static str, &[u8]) -> io::Result<()> + 'a;
+
 pub(crate) fn execute_host_supervised(
     program: &Path,
     args: &[OsString],
@@ -216,6 +218,7 @@ pub(crate) fn execute_host_supervised(
     bundle_dir: Option<&Path>,
     fastsh_root: Option<&Path>,
     file_limit: Option<(usize, bool)>,
+    stream: Option<&mut StreamSink<'_>>,
 ) -> io::Result<u32> {
     validate_launch_paths(program, cwd, bundle_dir)?;
     #[cfg(all(windows, target_pointer_width = "64"))]
@@ -226,10 +229,11 @@ pub(crate) fn execute_host_supervised(
         bundle_dir,
         fastsh_root,
         file_limit,
+        stream,
     );
     #[cfg(not(all(windows, target_pointer_width = "64")))]
     {
-        let _ = (args, fastsh_root, file_limit);
+        let _ = (args, fastsh_root, file_limit, stream);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "host-supervised execution requires 64-bit Windows",
@@ -657,6 +661,7 @@ mod tests {
                     None,
                     None,
                     mode.starts_with("hosted-paths").then_some((1, false)),
+                    None,
                 )
                 .unwrap();
                 std::process::exit(code as i32);

@@ -30,6 +30,19 @@ fn directory(path: &str) -> Result<OsString, &'static str> {
     Ok(dir)
 }
 
+pub(crate) fn valid_extension(value: &str) -> bool {
+    value
+        .strip_prefix('.')
+        .unwrap_or(value)
+        .split('.')
+        .all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '+'))
+        })
+}
+
 pub(crate) fn arguments(args: &[String]) -> Result<Arguments, &'static str> {
     let mut flags: Vec<OsString> = [
         "--no-config",
@@ -95,15 +108,10 @@ pub(crate) fn arguments(args: &[String]) -> Result<Arguments, &'static str> {
             }
             "--ext" => {
                 let ext = value()?;
-                let ext = ext.strip_prefix('.').unwrap_or(ext);
-                if ext.split('.').any(|part| {
-                    part.is_empty()
-                        || !part
-                            .chars()
-                            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '+'))
-                }) {
+                if !valid_extension(ext) {
                     return Err("files --ext expects a literal extension such as rs or d.ts");
                 }
+                let ext = ext.strip_prefix('.').unwrap_or(ext);
                 flags.push(format!("--type-add=runanvil:*.{ext}").into());
                 filtered = true;
             }

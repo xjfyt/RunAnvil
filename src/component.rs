@@ -122,6 +122,7 @@ struct ManifestEntry {
 pub(crate) enum ComponentScope {
     All,
     Script,
+    Workspace,
     Native,
     Only(ComponentId),
 }
@@ -180,7 +181,9 @@ impl Components {
             (ComponentId::Fd, manifest.fd),
             (ComponentId::Jq, manifest.jq),
         ] {
-            if (base_package || scope == ComponentScope::Only(id))
+            let workspace = scope == ComponentScope::Workspace
+                && matches!(id, ComponentId::Ripgrep | ComponentId::Fastsh);
+            if (base_package || workspace || scope == ComponentScope::Only(id))
                 && let Some(path) = validate_component(&directory, id, entry)?
             {
                 result.files.insert(id, path);
@@ -508,6 +511,19 @@ mod tests {
                 {"argv":["compact", "build.log"]}
             ])
         );
+    }
+
+    #[test]
+    fn workspace_checks_only_its_two_external_backends() {
+        let fixture = Fixture::new();
+        fixture.configure();
+        fs::write(fixture.0.join("coreutils.exe"), b"unexpected component").unwrap();
+        let components = fixture.open(ComponentScope::Workspace).unwrap();
+        assert!(components.executable(ComponentId::Fastsh).is_some());
+        assert!(components.executable(ComponentId::Coreutils).is_none());
+        assert!(components.bin().is_none());
+        fs::write(fixture.0.join("fastsh.exe"), b"unexpected component").unwrap();
+        assert!(fixture.open(ComponentScope::Workspace).is_err());
     }
 
     #[test]

@@ -144,6 +144,16 @@ impl Runtime {
         Self::open_inner(root, || Components::load(components))
     }
 
+    pub(crate) fn open_workspace(
+        components: Option<&Path>,
+        root: Option<&Path>,
+    ) -> Result<Self, RuntimeError> {
+        check_host(root)?;
+        Self::open_inner(root, || {
+            Components::load_with_scope(components, ComponentScope::Workspace)
+        })
+    }
+
     /// Verify the base package for a single script. Unix callers must still
     /// opt in to shell execution with with_posix_scripts().
     pub fn open_for_script(
@@ -401,9 +411,39 @@ impl Runtime {
         argv: Vec<String>,
         requested_cwd: Option<&Path>,
     ) -> Result<u32, RuntimeError> {
+        self.execute_host(argv, requested_cwd, None)
+    }
+
+    pub(crate) fn execute_host(
+        &self,
+        argv: Vec<String>,
+        requested_cwd: Option<&Path>,
+        stream: Option<&mut process::StreamSink<'_>>,
+    ) -> Result<u32, RuntimeError> {
         check_host(self.root.as_deref())?;
         let cwd = self.resolve_cwd(requested_cwd)?;
-        let result = match Self::plan_args(argv)? {
+        let plan = Self::plan_args(argv)?;
+        // A future route change must never bypass framing or add a backend to this profile.
+        if stream.is_some()
+            && !matches!(
+                &plan,
+                Plan::LimitedFiles { .. }
+                    | Plan::Worker {
+                        command: "outline" | "slice-batch" | "smart-diff",
+                        ..
+                    }
+                    | Plan::External {
+                        component: ComponentId::Ripgrep | ComponentId::Fastsh,
+                        ..
+                    }
+            )
+        {
+            return Err(RuntimeError::new(
+                "invalid_command",
+                "unsupported workspace backend",
+            ));
+        }
+        let result = match plan {
             Plan::LimitedFiles { args, count, null } => process::execute_host_supervised(
                 self.executable(ComponentId::Ripgrep)?,
                 &args,
@@ -411,10 +451,11 @@ impl Runtime {
                 None,
                 None,
                 Some((count, null)),
+                stream,
             ),
             Plan::Worker { command, args } => {
                 let (program, args) = self.worker_args(command, args)?;
-                process::execute_host_supervised(&program, &args, &cwd, None, None, None)
+                process::execute_host_supervised(&program, &args, &cwd, None, None, None, stream)
             }
             Plan::Native { command, args } => {
                 let output =
@@ -450,6 +491,7 @@ impl Runtime {
                     bundle_dir.as_deref(),
                     fastsh_root,
                     None,
+                    stream,
                 )
             }
         };
