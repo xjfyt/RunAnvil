@@ -111,6 +111,8 @@ pub enum NativeCommand {
 }
 
 pub enum Plan {
+    #[cfg(unix)]
+    PosixShell(String),
     Native {
         command: NativeCommand,
         args: Vec<String>,
@@ -159,12 +161,9 @@ pub fn plan(invocation: Invocation) -> Result<Plan, PlanError> {
             if script.contains('\0') {
                 return Err(PlanError::invalid("POSIX script contains a NUL character"));
             }
-            if cfg!(unix) {
-                return Err(PlanError {
-                    code: "component_unavailable",
-                    message: "POSIX subset scripts require the Windows fastsh component".into(),
-                });
-            }
+            #[cfg(unix)]
+            return Ok(Plan::PosixShell(script));
+            #[cfg(not(unix))]
             Ok(fastsh_plan(script))
         }
     }
@@ -217,7 +216,10 @@ fn plan_argv(mut argv: Vec<String>) -> Result<Plan, PlanError> {
         "rg" if cfg!(unix) => Some(ComponentId::Ripgrep),
         "fd" if cfg!(unix) => Some(ComponentId::Fd),
         "jq" if cfg!(unix) => Some(ComponentId::Jq),
-        _ => None,
+        _ => ComponentId::EXTRAS
+            .iter()
+            .copied()
+            .find(|id| id.name() == name.as_ref()),
     };
     if let Some(component) = direct {
         return Ok(Plan::External {
@@ -339,6 +341,19 @@ pub(crate) fn system_program(name: &str) -> Option<std::path::PathBuf> {
         })
 }
 
+/// The script interpreter is fixed independently of argv and the caller's PATH.
+pub(crate) fn posix_shell() -> Option<&'static std::path::Path> {
+    #[cfg(unix)]
+    {
+        const SH: &std::ffi::CStr = c"/bin/sh";
+        let path = std::path::Path::new(SH.to_str().unwrap());
+        // SAFETY: SH is a static NUL-terminated string.
+        (path.is_file() && unsafe { libc::access(SH.as_ptr(), libc::X_OK) } == 0).then_some(path)
+    }
+    #[cfg(not(unix))]
+    None
+}
+
 fn unix_capabilities() -> Value {
     let mut commands: Vec<_> = COREUTILS_COMMANDS.iter().chain(UNIX_EXTRA)
         .map(|&name| {
@@ -356,13 +371,35 @@ fn unix_capabilities() -> Value {
     ]);
     json!({
         "commands": commands,
-        "dialects":["argv"],
+        "dialects": if posix_shell().is_some() { &["argv", "posix"][..] } else { &["argv"][..] },
+        "posix": {
+            "backend":"sh",
+            "support":"system /bin/sh",
+            "requiresTrustedExecution":true,
+        },
         "aliases":[{"name":"[","command":"test","requiresClosingBracket":true,"available":system_program("[").is_some()}],
     })
 }
 
 /// Describes registry semantics. The runtime adds availability from its verified bundle.
 pub fn capabilities() -> Value {
+    let mut registry = base_capabilities();
+    let commands = registry["commands"].as_array_mut().expect("command list");
+    for id in ComponentId::EXTRAS {
+        let origin = match id {
+            ComponentId::Goawk => "benhoyt/goawk",
+            ComponentId::Astgrep => "ast-grep/ast-grep",
+            ComponentId::Fdfind => "sharkdp/fd",
+            ComponentId::Jqfull => "jqlang/jq",
+            _ => unreachable!(),
+        };
+        commands
+            .push(json!({"name":id.name(), "backend":id.name(), "origin":origin, "optional":true}));
+    }
+    registry
+}
+
+fn base_capabilities() -> Value {
     if cfg!(unix) {
         return unix_capabilities();
     }
@@ -517,7 +554,7 @@ mod tests {
             .collect();
         assert_eq!(
             unique_names.len(),
-            COREUTILS_COMMANDS.len() + FASTSH_COMMANDS.len() + 1
+            COREUTILS_COMMANDS.len() + FASTSH_COMMANDS.len() + 1 + ComponentId::EXTRAS.len()
         );
         for entry in commands {
             let name = entry["name"].as_str().unwrap();
@@ -552,12 +589,18 @@ mod tests {
                 }
                 Plan::External { component, .. } => assert_eq!(component.name(), entry["backend"]),
                 Plan::Native { .. } => assert_eq!(name, "echo"),
+                Plan::PosixShell(_) => panic!("argv must never select a shell"),
             }
         }
         assert!(system_program("/tmp/cat").is_none());
         assert!(system_program("sh").is_none());
         assert!(system_program("cat").unwrap().is_absolute());
-        assert!(plan(Invocation::Posix("ls".into())).is_err());
+        assert!(plan(argv(&["sh", "-c", "ls"])).is_err());
+        assert!(
+            matches!(plan(Invocation::Posix("ls".into())), Ok(Plan::PosixShell(script)) if script == "ls")
+        );
+        assert_eq!(posix_shell(), Some(std::path::Path::new("/bin/sh")));
+        assert_eq!(caps["dialects"], json!(["argv", "posix"]));
     }
 
     #[test]

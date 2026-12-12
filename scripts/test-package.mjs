@@ -44,6 +44,16 @@ try {
   const names = Object.values(summary.registry.commandsByBackend).flat().sort();
   assert.deepEqual(names, caps.registry.commands.filter(c => c.available).map(c => c.name).sort());
   assert.deepEqual(Object.keys(summary.registry.nativeFastPaths).sort(), ['echo', 'false', 'true']);
+  const extraFile = path.join(path.dirname(exe), 'extras', 'manifest.json');
+  const extras = fs.existsSync(extraFile) ? JSON.parse(fs.readFileSync(extraFile)) : {};
+  const optional = windows ? ['goawk', 'astgrep', 'fdfind', 'jqfull'] : ['goawk', 'astgrep'];
+  assert.deepEqual(caps.registry.commands.filter(c => c.optional).map(c => c.name).sort(), optional.sort());
+  for (const name of optional) {
+    const installed = Boolean(extras[name]);
+    assert.equal(registered.get(name)?.available, installed, name);
+    assert.equal(names.includes(name), installed, name);
+    if (!installed) invoke(['exec', '--', name, '--version'], 125);
+  }
   for (const name of ['cat', 'head', 'rg', 'ripgrep', 'fd', 'jq', 'sed', 'awk', 'grep']) {
     assert.equal(registered.get(name)?.available, true, name);
   }
@@ -70,12 +80,32 @@ try {
   }
   assert.equal(run(['fd', '--glob', '--max-results', '1', '*.json']).trim(), 'a.json');
   assert.equal(run(['jq', '-r', '.n', 'a.json']).trim(), '42');
-  if (!windows) {
-    assert.deepEqual(caps.registry.dialects, ['argv']);
+  invoke(['exec', '--', 'sh', '-c', 'true'], 125);
+  assert.equal(run(['echo', '$PATH', '|', '*.json']), '$PATH | *.json\n');
+  if (windows) {
+    invoke(['run', '--dialect', 'posix', '--', 'echo unsupported'], 2);
+  } else {
+    assert.deepEqual(caps.registry.dialects, ['argv', 'posix']);
+    assert.equal(caps.registry.posix.backend, 'sh');
+    assert.equal(caps.registry.posix.requiresTrustedExecution, true);
     assert.equal(run(['sed', '-n', '2p', file]), 'needle\n');
     assert.equal(run(['awk', 'NR == 3 { print $1 }', file]), 'third\n');
     assert.equal(run(['rg', '--no-config', '--count', 'needle', file]), '1\n');
-    invoke(['run', '--', 'echo unsupported'], 125);
+    invoke(['run', '--', 'echo missing-dialect'], 2);
+    invoke(['run', '--dialect', 'posix-subset', '--', 'echo unsupported'], 2);
+    const shell = (script, status = 0) => {
+      const result = JSON.parse(invoke(['--root', cwd, 'run', '--dialect', 'posix', '--json', '--', script], status));
+      assert.equal(result.backend, 'sh');
+      assert.equal(result.exitCodeScope, 'shell');
+      assert.equal(result.exitCode, status);
+      assert.equal(result.captureComplete, true);
+      return result;
+    };
+    assert.equal(shell('printf "%s|%s|%s" "$0" "$#" "$PATH"').stdoutText, 'runanvil|0|/usr/bin:/bin');
+    assert.equal(shell("jq -r '.n' a.json | rg --no-config -n 42").stdoutText, '1:42\n');
+    assert.equal(shell("fd --glob '*.json' | rg -F 'a.json'").stdoutText, 'a.json\n');
+    assert.equal(shell("printf 'ok'; printf 'details' >&2; exit 17", 17).stderrText, 'details');
+    assert.equal(shell('false | true').exitCode, 0);
     assert.equal(registered.get('cat').backend, 'system');
   }
   console.log('Archive checks passed: ' + count);

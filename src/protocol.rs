@@ -102,10 +102,25 @@ impl Connection {
         })
     }
 
+    fn scripts_enabled(&self) -> bool {
+        self.allow_execution && self.runtime.scripts_enabled()
+    }
+
     fn capabilities(&self, compact: bool) -> Value {
+        let mut runtime = if compact {
+            self.runtime.compact_capabilities()
+        } else {
+            self.runtime.capabilities()
+        };
+        let scripts_enabled = self.scripts_enabled();
+        if cfg!(unix) && !scripts_enabled {
+            runtime["registry"]["dialects"] = json!(["argv"]);
+            runtime["registry"].as_object_mut().unwrap().remove("posix");
+        }
         json!({
-            "runtime": if compact { self.runtime.compact_capabilities() } else { self.runtime.capabilities() },
+            "runtime": runtime,
             "executionEnabled": self.allow_execution,
+            "scriptsEnabled": scripts_enabled,
             "outputFormats": if self.protocol == Protocol::JsonRpc {
                 &["full", "compact"][..]
             } else {
@@ -265,7 +280,7 @@ fn compact_result(result: RunResult) -> Value {
     visible
 }
 
-fn tool_list(allow_execution: bool) -> Value {
+fn tool_list(allow_execution: bool, scripts_enabled: bool) -> Value {
     let mut tools = vec![json!({
         "name":"runanvil_capabilities",
         "description":"Report command availability and limits. Use compact=true to group names by backend.",
@@ -289,7 +304,7 @@ fn tool_list(allow_execution: bool) -> Value {
                 "oneOf":[{"required":["argv"]},{"required":["script"]}]
             }
         });
-        if cfg!(unix) {
+        if !scripts_enabled {
             run["description"] = json!(
                 "Run a registered command with literal argv under local user permissions. maxOutputBytes limits each stream."
             );
@@ -300,6 +315,10 @@ fn tool_list(allow_execution: bool) -> Value {
                 .unwrap()
                 .remove("script");
             schema["required"] = json!(["argv"]);
+        } else if cfg!(unix) {
+            run["description"] = json!(
+                "Run a registered argv command or a trusted /bin/sh script with local user permissions. Choose exactly one. maxOutputBytes limits each stream."
+            );
         }
         tools.push(run);
     }
@@ -410,6 +429,15 @@ fn execute_request(
     let parsed = serde_json::from_value::<RunRequest>(arguments);
     match parsed {
         Ok(request) if request.argv.is_some() != request.script.is_some() => {
+            if cfg!(unix) && request.script.is_some() && !connection.scripts_enabled() {
+                let message = "script execution requires --allow-scripts and an executable /bin/sh";
+                return match connection.protocol {
+                    Protocol::JsonRpc => connection.send(error(Some(&id), -32003, message, None)),
+                    Protocol::Mcp => {
+                        connection.send(response(&id, tool_error("SCRIPTS_DISABLED", message)))
+                    }
+                };
+            }
             connection.start(id, request, format, workers)
         }
         _ => connection.send(error(
@@ -523,9 +551,10 @@ fn handle_request(
             let cancelled = connection.jobs.lock().unwrap().cancel(&target, false);
             connection.send(response(&id, json!({"cancelled":cancelled})))
         }
-        (Protocol::Mcp, "tools/list") => {
-            connection.send(response(&id, tool_list(connection.allow_execution)))
-        }
+        (Protocol::Mcp, "tools/list") => connection.send(response(
+            &id,
+            tool_list(connection.allow_execution, connection.scripts_enabled()),
+        )),
         (Protocol::Mcp, "tools/call") => {
             let arguments = params
                 .get_mut("arguments")
@@ -749,10 +778,16 @@ mod tests {
             assert_eq!(init["capabilities"]["tools"]["listChanged"], false);
         }
         assert!(initialize(Protocol::Mcp, &json!({}), json!({})).is_none());
-        let tools = tool_list(false);
+        let tools = tool_list(false, false);
         assert_eq!(tools["tools"].as_array().unwrap().len(), 1);
         assert_eq!(tools["tools"][0]["name"], "runanvil_capabilities");
-        assert_eq!(tool_list(true)["tools"][1]["name"], "runanvil_run");
+        let argv_only = tool_list(true, false);
+        let schema = &argv_only["tools"][1]["inputSchema"];
+        assert_eq!(schema["required"], json!(["argv"]));
+        assert!(schema["properties"].get("script").is_none());
+        let enabled = tool_list(true, true);
+        assert_eq!(enabled["tools"][1]["name"], "runanvil_run");
+        assert!(enabled["tools"][1]["inputSchema"]["properties"]["script"].is_object());
     }
 
     #[test]

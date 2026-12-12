@@ -41,11 +41,12 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
     },
-    /// Run a script in the installed POSIX subset backend.
+    /// Run a trusted script with local user permissions.
     Run {
         #[command(flatten)]
         flags: RunFlags,
-        #[arg(long, value_enum, default_value = "posix-subset")]
+        #[arg(long, value_enum)]
+        #[cfg_attr(windows, arg(default_value = "posix-subset"))]
         dialect: Dialect,
         #[arg(allow_hyphen_values = true)]
         script: String,
@@ -57,12 +58,19 @@ enum Command {
         /// Permit trusted local callers to execute commands under this account.
         #[arg(long)]
         allow_execution: bool,
+        /// Permit trusted scripts to call /bin/sh with local user permissions.
+        #[cfg(unix)]
+        #[arg(long, requires = "allow_execution")]
+        allow_scripts: bool,
     },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Dialect {
+    #[cfg(windows)]
     PosixSubset,
+    #[cfg(unix)]
+    Posix,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -150,14 +158,31 @@ fn dispatch(
         }
         Command::Run {
             flags,
-            dialect: Dialect::PosixSubset,
+            dialect,
             script,
-        } => run(&open()?, flags, None, Some(script), false).map(u32::from),
+        } => {
+            let runtime = Runtime::open_for_script(components, root.as_deref())?;
+            let runtime = match dialect {
+                #[cfg(windows)]
+                Dialect::PosixSubset => runtime,
+                #[cfg(unix)]
+                Dialect::Posix => runtime.with_posix_scripts(),
+            };
+            run(&runtime, flags, None, Some(script), false).map(u32::from)
+        }
         Command::Serve {
             protocol,
             allow_execution,
+            #[cfg(unix)]
+            allow_scripts,
         } => {
             let runtime = open()?;
+            #[cfg(unix)]
+            let runtime = if allow_scripts {
+                runtime.with_posix_scripts()
+            } else {
+                runtime
+            };
             let mode = match protocol {
                 ServeProtocol::Stdio => Protocol::JsonRpc,
                 ServeProtocol::Mcp => Protocol::Mcp,

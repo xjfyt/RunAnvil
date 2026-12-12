@@ -23,9 +23,19 @@ pub enum ComponentId {
     Ripgrep,
     Fd,
     Jq,
+    Goawk,
+    Astgrep,
+    Fdfind,
+    Jqfull,
 }
 
 impl ComponentId {
+    pub(crate) const EXTRAS: &'static [Self] = if cfg!(windows) {
+        &[Self::Goawk, Self::Astgrep, Self::Fdfind, Self::Jqfull]
+    } else {
+        &[Self::Goawk, Self::Astgrep]
+    };
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Coreutils => "coreutils",
@@ -33,6 +43,10 @@ impl ComponentId {
             Self::Ripgrep => "ripgrep",
             Self::Fd => "fd",
             Self::Jq => "jq",
+            Self::Goawk => "goawk",
+            Self::Astgrep => "astgrep",
+            Self::Fdfind => "fdfind",
+            Self::Jqfull => "jqfull",
         }
     }
 
@@ -41,8 +55,10 @@ impl ComponentId {
             Self::Coreutils => COREUTILS_VERSION,
             Self::Fastsh => FASTSH_VERSION,
             Self::Ripgrep => "16.0.0",
-            Self::Fd => "10.5.2",
-            Self::Jq => "1.8.2",
+            Self::Fd | Self::Fdfind => "10.5.2",
+            Self::Jq | Self::Jqfull => "1.8.2",
+            Self::Goawk => "1.33.0",
+            Self::Astgrep => "0.51.3",
         }
     }
 
@@ -57,8 +73,11 @@ impl ComponentId {
                     "rg"
                 }
             }
-            Self::Fd => "fd",
-            Self::Jq => "jq",
+            Self::Goawk if cfg!(windows) => "goawk.exe",
+            Self::Astgrep if cfg!(windows) => "astgrep.exe",
+            Self::Fdfind => "fdfind.exe",
+            Self::Jqfull => "jqfull.exe",
+            _ => self.name(),
         }
     }
 }
@@ -78,6 +97,17 @@ struct Manifest {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ExtrasManifest {
+    schema_version: u32,
+    platform: String,
+    goawk: Option<ManifestEntry>,
+    astgrep: Option<ManifestEntry>,
+    fdfind: Option<ManifestEntry>,
+    jqfull: Option<ManifestEntry>,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManifestEntry {
     version: String,
@@ -87,6 +117,7 @@ struct ManifestEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ComponentScope {
     All,
+    Script,
     Native,
     Only(ComponentId),
 }
@@ -100,6 +131,12 @@ pub(crate) struct Components {
 impl Components {
     pub(crate) fn load(directory: Option<&Path>) -> io::Result<Self> {
         Self::load_with_scope(directory, ComponentScope::All)
+    }
+
+    /// Scripts use only the base package. No optional binary is bound into a
+    /// shell function or included in the child search path.
+    pub(crate) fn load_for_script(directory: Option<&Path>) -> io::Result<Self> {
+        Self::load_with_scope(directory, ComponentScope::Script)
     }
 
     pub(crate) fn load_with_scope(
@@ -118,14 +155,7 @@ impl Components {
             return Ok(result);
         };
         let directory = directory.canonicalize()?;
-        let manifest_path = directory.join("manifest.json");
-        let file = File::open(&manifest_path)?;
-        let mut bytes = Vec::new();
-        file.take(MANIFEST_LIMIT + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MANIFEST_LIMIT {
-            return Err(invalid("组件清单超过 16 KiB"));
-        }
-        let manifest: Manifest = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        let manifest: Manifest = read_manifest(&directory)?;
         if manifest.schema_version != 1 || manifest.platform != platform() {
             return Err(invalid("组件清单版本或平台不受支持"));
         }
@@ -138,6 +168,7 @@ impl Components {
         {
             return Err(invalid("清单包含不适用于当前系统的组件"));
         }
+        let base_package = matches!(scope, ComponentScope::All | ComponentScope::Script);
         for (id, entry) in [
             (ComponentId::Coreutils, manifest.coreutils),
             (ComponentId::Fastsh, manifest.fastsh),
@@ -145,13 +176,13 @@ impl Components {
             (ComponentId::Fd, manifest.fd),
             (ComponentId::Jq, manifest.jq),
         ] {
-            if (scope == ComponentScope::All || scope == ComponentScope::Only(id))
+            if (base_package || scope == ComponentScope::Only(id))
                 && let Some(path) = validate_component(&directory, id, entry)?
             {
                 result.files.insert(id, path);
             }
         }
-        if scope == ComponentScope::All || scope == ComponentScope::Only(ComponentId::Coreutils) {
+        if base_package || scope == ComponentScope::Only(ComponentId::Coreutils) {
             let bin = directory.join("bin");
             result.aliases = validate_aliases(
                 &bin,
@@ -162,7 +193,51 @@ impl Components {
                 result.bin = Some(bin);
             }
         }
+        if directory
+            .file_name()
+            .is_some_and(|name| name == "components")
+            && let Some(root) = directory.parent()
+            && (scope == ComponentScope::All
+                || matches!(scope, ComponentScope::Only(id) if ComponentId::EXTRAS.contains(&id)))
+        {
+            result.load_extras(root, scope)?;
+        }
         Ok(result)
+    }
+
+    fn load_extras(&mut self, root: &Path, scope: ComponentScope) -> io::Result<()> {
+        let directory = root.join("extras");
+        let metadata = match directory.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            other => other?,
+        };
+        if !metadata.file_type().is_dir() || directory.canonicalize()? != directory {
+            return Err(invalid("extras 必须是安装目录的实际子目录"));
+        }
+        let manifest: ExtrasManifest = read_manifest(&directory)?;
+        if manifest.schema_version != 1 || manifest.platform != platform() {
+            return Err(invalid("扩展清单版本或平台不受支持"));
+        }
+        let entries = [
+            (ComponentId::Goawk, manifest.goawk),
+            (ComponentId::Astgrep, manifest.astgrep),
+            (ComponentId::Fdfind, manifest.fdfind),
+            (ComponentId::Jqfull, manifest.jqfull),
+        ];
+        if entries.iter().all(|(_, entry)| entry.is_none()) {
+            return Err(invalid("扩展清单为空"));
+        }
+        for (id, entry) in entries {
+            if entry.is_some() && !ComponentId::EXTRAS.contains(&id) {
+                return Err(invalid("扩展清单包含不适用于当前系统的组件"));
+            }
+            if (scope == ComponentScope::All || scope == ComponentScope::Only(id))
+                && let Some(path) = validate_component(&directory, id, entry)?
+            {
+                self.files.insert(id, path);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn executable(&self, id: ComponentId) -> Option<&Path> {
@@ -181,13 +256,31 @@ impl Components {
             ComponentId::Ripgrep,
             ComponentId::Fd,
             ComponentId::Jq,
-        ] {
+        ]
+        .into_iter()
+        .chain(ComponentId::EXTRAS.iter().copied())
+        {
             value[id.name()] =
                 json!({"configured": self.files.contains_key(&id), "testedVersion": id.version()});
         }
         value["coreutils"]["shellAliases"] = json!(self.aliases);
         value
     }
+}
+
+fn read_manifest<T: serde::de::DeserializeOwned>(directory: &Path) -> io::Result<T> {
+    let path = directory.join("manifest.json");
+    if !path.symlink_metadata()?.file_type().is_file() {
+        return Err(invalid("组件清单必须是普通文件"));
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MANIFEST_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MANIFEST_LIMIT {
+        return Err(invalid("组件清单超过 16 KiB"));
+    }
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
 
 fn validate_component(
