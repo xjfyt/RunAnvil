@@ -169,6 +169,45 @@ pub fn plan(invocation: Invocation) -> Result<Plan, PlanError> {
     }
 }
 
+/// Always run non-interactively with diff-style exits. Never forward configuration
+/// commands, arbitrary flags or ambiguous git external-diff argument lists.
+fn omnidiff_plan(args: &[String]) -> Result<Plan, PlanError> {
+    let usage = || PlanError::invalid("omnidiff [--json | --context 0..20] [--] BEFORE AFTER");
+    let (mut options, inputs) = match args {
+        [flag, rest @ ..] if flag == "--json" => (vec!["--mode", "json"], rest),
+        [flag, value, rest @ ..] if flag == "--context" => {
+            if !value.bytes().all(|b| b.is_ascii_digit())
+                || !value.parse::<u8>().is_ok_and(|n| n <= 20)
+            {
+                return Err(usage());
+            }
+            (vec!["--context", value.as_str()], rest)
+        }
+        _ => (vec!["--context", "1"], args),
+    };
+    let [before, after] = (match inputs {
+        [sep, paths @ ..] if sep == "--" => paths,
+        _ if inputs.iter().any(|name| name.starts_with('-')) => return Err(usage()),
+        _ => inputs,
+    }) else {
+        return Err(usage());
+    };
+    if [before, after]
+        .iter()
+        .any(|name| name.is_empty() || name.as_str() == "-")
+    {
+        return Err(usage());
+    }
+    if options[0] == "--context" {
+        options.extend(["--headless", "--color", "never", "--layout", "stacked"]);
+    }
+    options.extend(["--minimal", "--exit-code", "--", before, after]);
+    Ok(Plan::External {
+        component: ComponentId::Omnidiff,
+        args: options.into_iter().map(OsString::from).collect(),
+    })
+}
+
 fn plan_argv(mut argv: Vec<String>) -> Result<Plan, PlanError> {
     let Some(requested) = argv.first() else {
         return Err(PlanError::invalid("argv must contain a command name"));
@@ -211,6 +250,9 @@ fn plan_argv(mut argv: Vec<String>) -> Result<Plan, PlanError> {
         });
     }
 
+    if name == "omnidiff" {
+        return omnidiff_plan(args);
+    }
     let direct = match name.as_ref() {
         "ripgrep" => Some(ComponentId::Ripgrep),
         "rg" if cfg!(unix) => Some(ComponentId::Ripgrep),
@@ -396,6 +438,12 @@ pub fn capabilities() -> Value {
         commands
             .push(json!({"name":id.name(), "backend":id.name(), "origin":origin, "optional":true}));
     }
+    commands.push(json!({
+        "name":"omnidiff", "backend":"omnidiff", "origin":"ivankovic/omnidiff",
+        "optional":true, "installation":"separate",
+        "usage":"omnidiff [--json | --context 0..20] [--] BEFORE AFTER",
+        "exitCodes":{"0":"equal","1":"different","2":"error"},
+    }));
     registry
 }
 
@@ -554,16 +602,50 @@ mod tests {
             .collect();
         assert_eq!(
             unique_names.len(),
-            COREUTILS_COMMANDS.len() + FASTSH_COMMANDS.len() + 1 + ComponentId::EXTRAS.len()
+            COREUTILS_COMMANDS.len() + FASTSH_COMMANDS.len() + 2 + ComponentId::EXTRAS.len()
         );
         for entry in commands {
             let name = entry["name"].as_str().unwrap();
-            let Plan::External { component, .. } = plan(argv(&[name, "--help"])).unwrap() else {
+            let Plan::External { component, .. } = plan(if name == "omnidiff" {
+                argv(&[name, "before", "after"])
+            } else {
+                argv(&[name, "--help"])
+            })
+            .unwrap() else {
                 panic!("expected a registered external command for {name}");
             };
             assert_eq!(entry["backend"], component.name(), "{name}");
         }
         assert!(!unique_names.contains("coreutils-manager"));
+    }
+
+    #[test]
+    fn omnidiff_has_only_bounded_two_file_modes() {
+        let args = external_arguments(
+            plan(argv(&["omnidiff", "--json", "--", "-a", "b c"])).unwrap(),
+            ComponentId::Omnidiff,
+        );
+        assert_eq!(
+            args,
+            [
+                "--mode",
+                "json",
+                "--minimal",
+                "--exit-code",
+                "--",
+                "-a",
+                "b c"
+            ]
+        );
+        for input in [
+            &["omnidiff", "--context", "21", "a", "b"][..],
+            &["omnidiff", "--json", "--context", "1", "a", "b"],
+            &["omnidiff", "--review", "b"],
+            &["omnidiff", "--", "-", "b"],
+            &["omnidiff", "a", "b", "c"],
+        ] {
+            assert!(matches!(plan(argv(input)), Err(error) if error.code == "invalid_invocation"));
+        }
     }
 
     #[test]
@@ -581,7 +663,12 @@ mod tests {
         let caps = capabilities();
         for entry in caps["commands"].as_array().unwrap() {
             let name = entry["name"].as_str().unwrap();
-            match plan(argv(&[name, "a b"])).unwrap() {
+            let args = if name == "omnidiff" {
+                argv(&[name, "a b", "c"])
+            } else {
+                argv(&[name, "a b"])
+            };
+            match plan(args).unwrap() {
                 Plan::System { name: actual, args } => {
                     assert_eq!(actual, name);
                     assert_eq!(args, ["a b"]);

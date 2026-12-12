@@ -27,6 +27,7 @@ jobs:
           persist-credentials: false
       - run: python3 scripts/test-release.py
       - run: python3 scripts/test-compat.py
+      - run: python3 scripts/test-install-omnidiff.py
       - run: python3 scripts/test-sign-release.py
       - id: plan
         env:
@@ -73,6 +74,7 @@ jobs:
           rustup target add "$target"
           cargo build --release --locked --target "$target"
       - run: python scripts/package.py ${{ matrix.platform }}
+      - run: python scripts/check-omnidiff.py ${{ matrix.platform }}
       - run: python scripts/extras.py ${{ matrix.platform }}
       - if: runner.os == 'Linux'
         run: bash scripts/test-linux.sh

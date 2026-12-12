@@ -47,7 +47,7 @@ function checkRegistry(exe, enabled) {
   const caps = JSON.parse(invoke(exe, ['capabilities']));
   const compact = JSON.parse(invoke(exe, ['capabilities', '--compact']));
   const names = Object.values(compact.registry.commandsByBackend).flat();
-  const optional = caps.registry.commands.filter(command => command.optional);
+  const optional = caps.registry.commands.filter(command => command.optional && !command.installation);
   assert.deepEqual(optional.map(command => command.name).sort(), expected);
   assert.equal(manifest.platform, caps.platform.os + '-' + caps.platform.arch);
   assert.equal(sources.version, caps.version);

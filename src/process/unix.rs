@@ -66,9 +66,14 @@ impl Child {
         if unsafe { info.si_pid() } == 0 {
             return Ok(None);
         }
-        Ok(Some(
-            (info.si_code == libc::CLD_EXITED).then(|| unsafe { info.si_status() }),
-        ))
+        // Darwin's waitid can expose more than eight bits (e.g. 258 for
+        // a sh syntax error). Match waitpid and ExitStatus::code so the
+        // receipt and the CLI return the same Unix exit code.
+        let code = (info.si_code == libc::CLD_EXITED).then(|| {
+            // SAFETY: waitid filled siginfo for this child's normal exit.
+            unsafe { info.si_status() & 0xff }
+        });
+        Ok(Some(code))
     }
 
     // Darwin excludes zombies from killpg1. A group whose only remaining member

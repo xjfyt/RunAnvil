@@ -47,7 +47,11 @@ try {
   const extraFile = path.join(path.dirname(exe), 'extras', 'manifest.json');
   const extras = fs.existsSync(extraFile) ? JSON.parse(fs.readFileSync(extraFile)) : {};
   const optional = windows ? ['goawk', 'astgrep', 'fdfind', 'jqfull'] : ['goawk', 'astgrep'];
-  assert.deepEqual(caps.registry.commands.filter(c => c.optional).map(c => c.name).sort(), optional.sort());
+  assert.deepEqual(caps.registry.commands.filter(c => c.optional && !c.installation).map(c => c.name).sort(), optional.sort());
+  const omni = registered.get('omnidiff');
+  assert.equal(omni.installation, 'separate');
+  assert.equal(omni.available, names.includes('omnidiff'));
+  if (!omni.available) invoke(['exec', '--', 'omnidiff', 'a', 'b'], 125);
   for (const name of optional) {
     const installed = Boolean(extras[name]);
     assert.equal(registered.get(name)?.available, installed, name);

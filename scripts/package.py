@@ -145,6 +145,10 @@ def stage(platform, dest):
     (dest / clients).mkdir(parents=True)
     for script in ["runanvil.mjs", "example.mjs", "bench.mjs"]:
         shutil.copyfile(ROOT / clients / script, dest / clients / script)
+    adapter = Path("integrations/omnidiff")
+    (dest / adapter).mkdir(parents=True)
+    for file in ["install.py", "lock.json"]:
+        shutil.copyfile(ROOT / adapter / file, dest / adapter / file)
     manifest = {"schemaVersion": 1, "platform": platform}
     assets = LOCK["platforms"][platform]
     notices = {key: value for key, value in LOCK["notices"].items() if key.split("-")[0] in assets}

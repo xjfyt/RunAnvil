@@ -27,6 +27,7 @@ pub enum ComponentId {
     Astgrep,
     Fdfind,
     Jqfull,
+    Omnidiff,
 }
 
 impl ComponentId {
@@ -47,6 +48,7 @@ impl ComponentId {
             Self::Astgrep => "astgrep",
             Self::Fdfind => "fdfind",
             Self::Jqfull => "jqfull",
+            Self::Omnidiff => "omnidiff",
         }
     }
 
@@ -58,6 +60,7 @@ impl ComponentId {
             Self::Fd | Self::Fdfind => "10.5.2",
             Self::Jq | Self::Jqfull => "1.8.2",
             Self::Goawk => "1.33.0",
+            Self::Omnidiff => "0.7.0",
             Self::Astgrep => "0.51.3",
         }
     }
@@ -76,6 +79,7 @@ impl ComponentId {
             Self::Goawk if cfg!(windows) => "goawk.exe",
             Self::Astgrep if cfg!(windows) => "astgrep.exe",
             Self::Fdfind => "fdfind.exe",
+            Self::Omnidiff if cfg!(windows) => "omnidiff.exe",
             Self::Jqfull => "jqfull.exe",
             _ => self.name(),
         }
@@ -197,23 +201,64 @@ impl Components {
             .file_name()
             .is_some_and(|name| name == "components")
             && let Some(root) = directory.parent()
-            && (scope == ComponentScope::All
-                || matches!(scope, ComponentScope::Only(id) if ComponentId::EXTRAS.contains(&id)))
         {
-            result.load_extras(root, scope)?;
+            if scope == ComponentScope::All
+                || matches!(scope, ComponentScope::Only(id) if ComponentId::EXTRAS.contains(&id))
+            {
+                result.load_extras(root, scope)?;
+            }
+            if scope == ComponentScope::All || scope == ComponentScope::Only(ComponentId::Omnidiff)
+            {
+                result.load_omnidiff(root)?;
+            }
         }
         Ok(result)
     }
 
-    fn load_extras(&mut self, root: &Path, scope: ComponentScope) -> io::Result<()> {
-        let directory = root.join("extras");
+    fn optional_directory(root: &Path, name: &str) -> io::Result<Option<PathBuf>> {
+        let directory = root.join(name);
         let metadata = match directory.symlink_metadata() {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             other => other?,
         };
         if !metadata.file_type().is_dir() || directory.canonicalize()? != directory {
-            return Err(invalid("extras 必须是安装目录的实际子目录"));
+            return Err(invalid(format!("{name} 必须是安装目录的实际子目录")));
         }
+        Ok(Some(directory))
+    }
+
+    // A separate upstream install, never resolved from PATH or a caller-provided manifest.
+    fn load_omnidiff(&mut self, root: &Path) -> io::Result<()> {
+        let Some(directory) = Self::optional_directory(root, "providers")? else {
+            return Ok(());
+        };
+        let id = ComponentId::Omnidiff;
+        match directory.join(id.filename()).symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            other => other?,
+        };
+        let lock: Value = serde_json::from_str(include_str!("../integrations/omnidiff/lock.json"))
+            .map_err(io::Error::other)?;
+        let sha256 = lock["platforms"][platform()]["binarySha256"]
+            .as_str()
+            .ok_or_else(|| invalid("当前平台没有受支持的 OmniDiff 程序"))?;
+        if lock["schemaVersion"] != 1 || lock["version"] != id.version() {
+            return Err(invalid("OmniDiff 版本与内置清单不符"));
+        }
+        let entry = ManifestEntry {
+            version: id.version().to_owned(),
+            sha256: sha256.to_owned(),
+        };
+        if let Some(path) = validate_component(&directory, id, Some(entry))? {
+            self.files.insert(id, path);
+        }
+        Ok(())
+    }
+
+    fn load_extras(&mut self, root: &Path, scope: ComponentScope) -> io::Result<()> {
+        let Some(directory) = Self::optional_directory(root, "extras")? else {
+            return Ok(());
+        };
         let manifest: ExtrasManifest = read_manifest(&directory)?;
         if manifest.schema_version != 1 || manifest.platform != platform() {
             return Err(invalid("扩展清单版本或平台不受支持"));
@@ -256,6 +301,7 @@ impl Components {
             ComponentId::Ripgrep,
             ComponentId::Fd,
             ComponentId::Jq,
+            ComponentId::Omnidiff,
         ]
         .into_iter()
         .chain(ComponentId::EXTRAS.iter().copied())
