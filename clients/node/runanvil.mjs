@@ -150,7 +150,8 @@ export async function openRunAnvil({
   function request(method, params, deadlineMs, signal) {
     if (stopped) throw new RunAnvilError('closed', 'client is closed');
     if (signal?.aborted) throw new RunAnvilError('aborted', 'request aborted');
-    if (method === 'execute' && (blocked || pending.size >= concurrency) && waiting.length >= maxQueue) {
+    const queued = method === 'execute' || method === 'capabilities';
+    if (queued && (blocked || pending.size >= concurrency) && waiting.length >= maxQueue) {
       throw new RunAnvilError('queue_full', 'client queue is full');
     }
     const frame = JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params });
@@ -160,20 +161,22 @@ export async function openRunAnvil({
       frame: frame + '\n', expires: performance.now() + deadlineMs,
     };
     function cancel(code) {
-      if (method !== 'execute') {
+      if (!queued) {
         stop(code, method + ' deadline exceeded');
         return;
       }
       clean(job);
       const sent = pending.has(job.id);
-      job.reject(new RunAnvilError(code, 'execution ' + code, sent));
+      const action = method === 'execute' ? 'execution' : 'discovery';
+      job.reject(new RunAnvilError(code, action + ' ' + code, sent));
       if (!sent) {
         waiting.splice(waiting.indexOf(job), 1);
         return;
       }
       // Keep the original slot until the terminal receipt arrives. A cancel
       // acknowledgement only confirms the server received the cancellation.
-      job.timer = setTimeout(() => stop('disconnected', 'execution did not settle'), GRACE_MS);
+      job.timer = setTimeout(() => stop('disconnected', action + ' did not settle'), GRACE_MS);
+      if (method === 'capabilities') return; // Discovery has no cancellable child.
       request('cancel', { requestId: job.id }, GRACE_MS)
         .catch(() => stop('disconnected', 'cancellation failed'));
     }
@@ -263,8 +266,17 @@ export async function openRunAnvil({
     const deadline = integer(deadlineMs ?? budget + 5_000, 1, 600_000, 'deadlineMs');
     return request('execute', options, deadline, signal);
   }
+  async function agentCapabilities({ signal, deadlineMs = 10_000 } = {}) {
+    if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('expected AbortSignal');
+    integer(deadlineMs, 1, 600_000, 'deadlineMs');
+    const view = await request('capabilities', { agent: true }, deadlineMs, signal);
+    if (view?.schemaVersion !== 1 || view.executionEnabled !== true || !Array.isArray(view.examples)) {
+      throw new RunAnvilError('incompatible', 'runtime does not support agent examples', true);
+    }
+    return view;
+  }
   return {
     pid: proc.pid, serverInfo: init.serverInfo, capabilities: init.capabilities,
-    execute, close, closed: closed.promise, [Symbol.asyncDispose]: close,
+    agentCapabilities, execute, close, closed: closed.promise, [Symbol.asyncDispose]: close,
   };
 }

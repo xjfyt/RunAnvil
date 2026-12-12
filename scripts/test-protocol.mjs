@@ -164,6 +164,14 @@ async function tests(exe, fixtures) {
     assert.equal(grouped.scriptsEnabled, false);
     if (!windows) assert.deepEqual(grouped.runtime.registry.dialects, ['argv']);
     assert.equal((await client.request('capabilities', 11, { compact: 'true' })).error.code, -32602);
+    const short = (await client.request('capabilities', 12, { agent: true })).result;
+    assert.equal(short.executionEnabled, false);
+    assert.equal(short.runtime, undefined);
+    assert.deepEqual(short.exit1, { files: 'noMatch', ripgrep: 'noMatch', diff: 'different' });
+    for (const args of [{ agent: 'true' }, { agent: true, compact: true }, { agent: true, script: true }]) {
+      assert.equal((await client.request('capabilities', 13, args)).error.code, -32602);
+    }
+    assert.deepEqual((await client.request('capabilities', 14, { agent: false })).result, caps.result);
     assert.ok(JSON.stringify(grouped).length < JSON.stringify(caps.result).length / 3);
     const disabled = await client.request('execute', 3, { argv: ['echo', 'blocked'] });
     assert.equal(disabled.error.code, -32003);
@@ -173,6 +181,26 @@ async function tests(exe, fixtures) {
     client.child.stdin.end();
     assert.equal((await client.read()).error.code, -32700);
     await client.expectEnd();
+  });
+
+  await scenario('copy agent examples directly into argv', 'stdio', true, async (client, root) => {
+    const view = (await client.request('capabilities', 'examples', { agent: true })).result;
+    assert.equal(view.executionEnabled, true);
+    assert.equal(view.examples.length, 6);
+    assert.ok(Buffer.byteLength(JSON.stringify(view)) < 512);
+    await fs.mkdir(path.join(root, 'src'));
+    await fs.writeFile(path.join(root, 'src/main.rs'), '// TODO\n'.repeat(30));
+    await fs.writeFile(path.join(root, 'build.log'), 'ok\n'.repeat(8));
+    await fs.writeFile(path.join(root, 'old.rs'), 'const N: i32 = 1;\n');
+    await fs.writeFile(path.join(root, 'new.rs'), 'const N: i32 = 2;\n');
+    for (const example of view.examples) {
+      const name = example.argv[0];
+      const result = (await client.request('execute', name, example)).result;
+      assert.equal(result.termination, 'exited', name);
+      assert.equal(result.exitCode, name === 'diff' ? 1 : 0, name);
+      assert.equal(result.exitMeaning, name === 'diff' ? 'different' : undefined);
+      assert.ok(result.captureComplete && !result.stdoutTruncated && result.stdoutText, name);
+    }
   });
 
   await scenario('stdio compact output and byte budgets', 'stdio', true, async (client, root) => {
@@ -249,6 +277,13 @@ async function tests(exe, fixtures) {
     await initializeMcp(client, '2025-11-25');
     const list = await client.request('tools/list', 1);
     assert.deepEqual(list.result.tools.map(tool => tool.name), ['runanvil_capabilities']);
+    assert.equal(list.result.tools[0].inputSchema.properties.agent.type, 'boolean');
+    const short = receipt(await client.request('tools/call', 'agent', {
+      name: 'runanvil_capabilities', arguments: { agent: true },
+    }));
+    assert.equal(short.executionEnabled, false);
+    assert.equal(short.examples.length, 6);
+    assert.ok(Buffer.byteLength(JSON.stringify(short)) < 512);
     const caps = receipt(await client.request('tools/call', 2, { name: 'runanvil_capabilities' }));
     assert.equal(caps.executionEnabled, false);
     const compact = receipt(await client.request('tools/call', 4, {

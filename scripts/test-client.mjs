@@ -38,6 +38,21 @@ async function tests(open, executable, root) {
   const connect = (options = {}) => open({ executable, root, ...options });
   const echo = text => ({ argv: ['echo', text] });
   const slow = { argv: ['sleep', '30'] };
+  await scenario('short agent examples are opt-in and share queue bounds', async () => {
+    await using client = await connect({ concurrency: 1, maxQueue: 1 });
+    assert.ok(client.capabilities.runtime.registry.commands.length > 6);
+    const agent = await client.agentCapabilities();
+    assert.equal(agent.executionEnabled, true);
+    assert.equal(agent.examples.length, 6);
+    const query = agent.examples.find(row => row.argv[0] === 'processes');
+    assert.match((await client.execute(query)).stdout, /^PID\tPPID\tNAME/);
+    const active = client.execute({ ...slow, timeoutMs: 250 });
+    const queued = client.agentCapabilities({ deadlineMs: 40 });
+    await assert.rejects(client.agentCapabilities(), { code: 'queue_full', sent: false });
+    await assert.rejects(queued, { code: 'deadline_exceeded', sent: false });
+    assert.equal((await active).termination, 'timedOut');
+    assert.deepEqual(await client.agentCapabilities(), agent);
+  });
   await scenario('trusted paths, bounded options and startup failure', async () => {
     await assert.rejects(connect({ executable: 'runanvil' }), TypeError);
     await assert.rejects(connect({ root: '.' }), TypeError);
