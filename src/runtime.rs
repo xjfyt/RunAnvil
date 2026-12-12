@@ -14,9 +14,9 @@ use crate::process::{self, ProcessOutput, ProcessSpec, Termination};
 
 const MAX_ARGUMENTS: usize = 512;
 const MAX_COMMAND_BYTES: usize = 16 * 1024;
-const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const DEFAULT_OUTPUT_BYTES: usize = 64 * 1024;
-const MAX_TIMEOUT_MS: u64 = 300_000;
+pub(crate) const MAX_TIMEOUT_MS: u64 = 300_000;
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 
 #[derive(Debug, Deserialize)]
@@ -272,18 +272,35 @@ impl Runtime {
         self.components.executable(ComponentId::Fastsh).is_some()
     }
 
+    pub(crate) fn has_worker(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    /// Check only the route selected for a literal example. No fallback or execution.
+    pub(crate) fn plan_available(&self, plan: &Plan) -> bool {
+        match plan {
+            Plan::Worker { .. } => self.has_worker(),
+            Plan::External { component, .. } => self.components.executable(*component).is_some(),
+            Plan::System { name, .. } => backend::system_program(name).is_some(),
+            Plan::Native { .. } => true,
+            #[cfg(unix)]
+            Plan::PosixShell(_) => self.scripts_enabled(),
+        }
+    }
+
     pub fn capabilities(&self) -> Value {
         let components = self.components.capabilities();
         let mut registry = backend::capabilities();
-        // Independent of the ordinary diff command and any optional provider.
-        registry["smartDiff"] = json!(self.worker.is_some());
+        // Worker modes are independent of the ordinary commands' providers.
+        registry["batchSlice"] = json!(self.has_worker());
+        registry["smartDiff"] = json!(self.has_worker());
         if let Some(commands) = registry["commands"].as_array_mut() {
             for command in commands {
                 if let Some(id) = command["backend"].as_str()
                     && id != "system"
                 {
                     command["available"] = if id == "builtin" {
-                        json!(self.worker.is_some())
+                        json!(self.has_worker())
                     } else {
                         components[id]["configured"].clone()
                     };
@@ -337,6 +354,7 @@ impl Runtime {
         }
         *registry = json!({
             "commandsByBackend":groups,
+            "batchSlice":registry["batchSlice"].take(),
             "smartDiff":registry["smartDiff"].take(),
             "nativeFastPaths":native,
             "dialects":registry["dialects"].take(),

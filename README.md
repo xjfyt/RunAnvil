@@ -11,7 +11,7 @@ runanvil capabilities --agent
 runanvil exec -- diff --smart old.py new.py
 runanvil exec -- files --ext rs --sort path src
 runanvil exec -- processes --name node --limit 10 --json
-runanvil exec -- slice src/main.rs:1-20
+runanvil exec -- slice --batch src/main.rs:1-5 src/main.rs:20-24
 runanvil exec -- ripgrep --no-config --json 'fn main' src
 runanvil exec --json --max-output-bytes 4096 -- head -n 40 README.md
 runanvil exec -- jq -r '.name' package.json
@@ -22,7 +22,7 @@ runanvil exec -- jq -r '.name' package.json
 | Windows x64 / ARM64 | Microsoft Coreutils、fastsh、ripgrep | 91 个基础命令名和 `[`，支持 `run` 脚本、`slice`、`outline`、`compact`、Windows Job 托管 |
 | Linux、macOS 的 x64 / ARM64 | ripgrep、fd、jq | 直接调用固定系统目录中可用的注册工具。BSD 与 GNU 参数存在差异，支持字面 argv 和显式 `run --dialect posix` |
 
-[文件与进程检索](docs/12-文件与进程检索.md)提供跨平台的 `files`、`processes`。选择 `slice` 可一次读取多个行号区间，`compact` 可折叠重复日志。两者的[输入限制](docs/06-命令矩阵.md)随平台而异。跨平台需要原版搜索参数时用 `ripgrep`。Windows 的 `rg` 走 fastsh 子集，可用 `--counts`，不支持原版 JSON 事件。精简查询按后端列出当前可用命令。各平台完整信息见 `capabilities` 的 `registry.commands`、`available`、`backend`、`nativeFastPath`。
+[文件与进程检索](docs/12-文件与进程检索.md)提供跨平台的 `files`、`processes`。只关心是否匹配时用 `files --quiet --ext rs src`。在各平台用 `slice --batch` 读取同一 UTF-8 文件的多个区间只扫描一次，`compact` 可折叠重复日志。详见[输入限制](docs/06-命令矩阵.md#文本范围与日志)。跨平台需要原版搜索参数时用 `ripgrep`。Windows 的 `rg` 走 fastsh 子集，可用 `--counts`，不支持原版 JSON 事件。精简查询按后端列出当前可用命令。各平台完整信息见 `capabilities` 的 `registry.commands`、`available`、`backend`、`nativeFastPath`。
 
 ### 可选工具
 
@@ -46,7 +46,7 @@ runanvil serve mcp
 runanvil --root . serve stdio --allow-execution
 ```
 
-连续任务可复用 [Node.js 常驻客户端](docs/09-常驻客户端.md)，无需安装 npm 包。Linux 和 macOS 需要开放系统脚本时，同时指定 `--allow-scripts`，详见[执行权限](docs/02-接口合同.md)。
+连续任务可复用 [Node.js 常驻客户端](docs/09-常驻客户端.md)，无需安装 npm 包。打开时传 `agent: true` 可在握手中取得命令示例。Linux 和 macOS 需要开放系统脚本时，同时指定 `--allow-scripts`，详见[执行权限](docs/02-接口合同.md)。
 
 默认只允许发现。需要执行的本地客户端显式指定根目录和 `--allow-execution`。原生 stdio 每行一个 JSON 对象，按 ID 读取响应，可发送以下请求。
 

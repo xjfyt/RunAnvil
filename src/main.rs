@@ -122,7 +122,7 @@ fn main() {
                 std::process::exit(code);
             }
             Ok([cmd, rest @ ..]) if cmd == "processes" => process_list::run(rest),
-            Ok([cmd, rest @ ..]) if matches!(cmd.as_str(), "slice" | "compact") => {
+            Ok([cmd, rest @ ..]) if matches!(cmd.as_str(), "slice" | "slice-batch" | "compact") => {
                 text_tools::run(cmd, rest)
             }
             _ => Err("invalid worker arguments".to_owned()),

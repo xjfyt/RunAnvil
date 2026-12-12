@@ -864,6 +864,11 @@
       "expected": { "cliExit": 0, "backend": "fastsh", "stdout": "==> source.txt:2-3 (of 3) <==\n2: beta\n3: gamma\n\n==> 中文 数据.txt:1-1 (of 2) <==\n1: A 10\n" }
     },
     {
+      "id": "slice-batch-request-order",
+      "argv": ["slice", "--batch", "-N", "source.txt:3-3", "source.txt:1-1"],
+      "expected": { "cliExit": 0, "backend": "builtin", "stdout": "==> source.txt:3-3 (of 3) <==\ngamma\n\n==> source.txt:1-1 (of 3) <==\nalpha\n" }
+    },
+    {
       "id": "slice-single-quote",
       "argv": ["slice", "a'b.txt:1-1"],
       "expected": { "cliExit": 0, "backend": "fastsh", "stdout": "==> a'b.txt:1-1 (of 1) <==\n1: abc\n" }

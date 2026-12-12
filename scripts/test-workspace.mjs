@@ -94,6 +94,28 @@ try {
   const ranges = ['slice', 'before.txt:2-3', 'after.txt:1-1'];
   const lines = '==> before.txt:2-3 (of 3) <==\n2: two\n3: three\n\n==> after.txt:1-1 (of 3) <==\n1: one\n';
   assert.equal(run(ranges).stdoutText, lines);
+  const batch = ['slice', '--batch', ...ranges.slice(1), 'before.txt:1-1'];
+  const ordered = lines + '\n==> before.txt:1-1 (of 3) <==\n1: one\n';
+  const grouped = run(batch);
+  assert.equal(grouped.backend, 'builtin');
+  assert.equal(grouped.stdoutText, ordered);
+  const bad = execute([...batch, 'missing.txt:1-1'], 1, fallback);
+  assert.equal(bad.stdoutText, '');
+  assert.match(bad.stderrText, /^slice: .*missing\.txt/);
+  assert.equal(bad.fallback, undefined);
+  assert.equal(bad.exitMeaning, undefined);
+  fs.writeFileSync(path.join(root, 'big.txt'), ('x'.repeat(31) + '\n').repeat(65536));
+  const many = Array.from({ length: 9 }, (_, i) => 'big.txt:' + (i + 1));
+  const repeated = run(['slice', '--batch', '-C', '0', ...many]);
+  assert.equal(repeated.stdoutText.match(/of 65536/g)?.length, 9);
+  assert.equal(run([...batch, 'src:2'], 1).stdoutText, '');
+  function verifyOrdinaryBudget(opts) {
+    const limit = execute(['slice', ...many], 1, opts);
+    assert.equal(limit.stdoutText, '');
+    assert.match(limit.stderrText, /16 MiB/);
+    assert.equal(limit.fallback?.requested, windows ? 'slice' : undefined);
+  }
+  if (!windows) verifyOrdinaryBudget(['exec']);
   const folded = run(['compact', 'events.log']).stdoutText;
   assert.ok(folded.includes('fatal error') && folded.length < 100);
   if (!windows) {
@@ -147,6 +169,14 @@ try {
     const platform = JSON.parse(fs.readFileSync(path.join(base, 'components/manifest.json'))).platform;
     fs.writeFileSync(manifest, JSON.stringify({ schemaVersion: 1, platform }));
     const opts = ['--components', dir, ...fallback];
+    const direct = execute(batch, 0, ['--components', dir, 'exec']);
+    assert.equal(direct.backend, 'builtin');
+    assert.equal(direct.stdoutText, ordered);
+    assert.equal(direct.fallback, undefined);
+    const reduced = JSON.parse(invoke(['--components', dir, 'capabilities', '--agent']).stdout);
+    assert.ok(reduced.examples.some(row => row.argv[0] === 'slice' && row.argv[1] === '--batch'));
+    assert.ok(!reduced.examples.some(row => row.argv[0] === 'compact'));
+    verifyOrdinaryBudget(opts);
     const selected = execute(ranges, 0, opts);
     assert.equal(selected.backend, 'builtin');
     assert.equal(selected.fallback.requested, 'slice');
@@ -158,15 +188,21 @@ try {
   }
 
   await using client = await openRunAnvil({ executable: exe, root, allowFallback: true });
-  const result = await client.execute({ argv: comparison });
+  const request = argv => {
+    count++;
+    return client.execute({ argv });
+  };
+  const result = await request(comparison);
   assert.deepEqual(result.fallback, routes);
   assert.equal(result.exitCode, 1);
   assert.equal(result.exitMeaning, 'different');
-  assert.equal((await client.execute({ argv: ['false'] })).exitMeaning, undefined);
-  assert.equal(JSON.parse((await client.execute({ argv: self })).stdout).matched, 1);
-  await assert.rejects(client.execute({ argv: ['omnidiff', '--json', ...comparison.slice(1)] }),
+  assert.equal((await request(['false'])).exitMeaning, undefined);
+  assert.equal(JSON.parse((await request(self)).stdout).matched, 1);
+  await assert.rejects(request(['omnidiff', '--json', ...comparison.slice(1)]),
     e => e.data?.code === 'component_unavailable' && e.data.executionState === 'notStarted');
-  count += 4;
+  const viaClient = await request(batch);
+  assert.equal(viaClient.stdout, ordered);
+  assert.equal(viaClient.fallback, undefined);
   console.log('Workspace checks passed: ' + count);
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

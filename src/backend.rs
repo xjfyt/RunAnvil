@@ -254,6 +254,9 @@ fn plan_argv(mut argv: Vec<String>) -> Result<Plan, PlanError> {
         });
     }
 
+    if name == "slice" && batch_slice(args) {
+        return Ok(worker_plan("slice-batch", &args[1..]));
+    }
     if name == "diff" && args.first().is_some_and(|flag| flag == "--smart") {
         let files = &args[1..];
         let explicit = files.first().is_some_and(|arg| arg == "--");
@@ -376,11 +379,18 @@ pub(crate) fn exit_one_meaning(argv: &[String]) -> Option<&'static str> {
     }
 }
 
+fn batch_slice(args: &[String]) -> bool {
+    args.first().is_some_and(|flag| flag == "--batch")
+}
+
 pub(crate) fn has_alternative(argv: &[String]) -> bool {
-    argv.first().is_some_and(|name| {
-        let name = normalized_name(name);
-        name == "omnidiff" || (cfg!(windows) && matches!(name.as_ref(), "slice" | "compact"))
-    })
+    argv.first()
+        .is_some_and(|name| match normalized_name(name).as_ref() {
+            "omnidiff" => true,
+            "compact" => cfg!(windows),
+            "slice" if cfg!(windows) => !batch_slice(&argv[1..]),
+            _ => false,
+        })
 }
 
 /// Only called for an already validated argv whose primary component is absent.
@@ -407,6 +417,7 @@ pub(crate) fn fallback_plan(argv: &[String]) -> Option<(&'static str, &'static s
             .ok()?;
             Some(("omnidiff", "diff", alternate))
         }
+        "slice" if batch_slice(args) => None,
         "slice" | "compact" if cfg!(windows) => {
             let command = worker_name(&name)?;
             Some((command, command, worker_plan(command, args)))
@@ -732,6 +743,40 @@ mod tests {
             }
         }
         assert!(!unique_names.contains("coreutils-manager"));
+    }
+
+    #[test]
+    fn batch_slice_is_always_a_direct_worker_plan() {
+        let args = ["slice", "--batch", "-C", "1", "--", "a b:1", "a b:4"];
+        let Plan::Worker {
+            command,
+            args: rest,
+        } = plan(argv(&args)).unwrap()
+        else {
+            panic!("batch slice requires a worker");
+        };
+        assert_eq!(command, "slice-batch");
+        assert_eq!(rest, args[2..]);
+        let owned = args.map(String::from);
+        assert!(!has_alternative(&owned));
+        assert!(fallback_plan(&owned).is_none());
+        let literal = plan(argv(&["slice", "--", "--batch:1"])).unwrap();
+        assert!(!matches!(
+            literal,
+            Plan::Worker {
+                command: "slice-batch",
+                ..
+            }
+        ));
+        #[cfg(windows)]
+        assert!(matches!(
+            plan(argv(&["SLICE.ExE", "--batch", "a:1"])).unwrap(),
+            Plan::Worker {
+                command: "slice-batch",
+                ..
+            }
+        ));
+        assert!(plan(argv(&["slice-batch", "a:1"])).is_err());
     }
 
     #[test]

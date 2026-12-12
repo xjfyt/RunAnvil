@@ -10,23 +10,27 @@ const MAX_FILES: usize = 32;
 const MAX_LINE: usize = 256 * 1024;
 const MAX_INPUT: usize = 16 * 1024 * 1024;
 const MAX_OUTPUT: usize = 1024 * 1024;
-const SLICE: &str =
-    "slice [-C N | --context N] [-N | --no-line-number] [--] FILE:START-END|FILE:LINE ...";
+const SLICE: &str = "slice [--batch] [-C N | --context N] [-N | --no-line-number] [--] FILE:START-END|FILE:LINE ...";
 const COMPACT: &str = "compact [--] FILE ...";
 
 pub fn run(command: &str, args: &[String]) -> Result<(), String> {
-    let root = std::env::current_dir().map_err(|e| format!("{command}: {e}"))?;
-    let output = render(&root, command, args).map_err(|e| format!("{command}: {e}"))?;
+    let label = if command == "slice-batch" {
+        "slice"
+    } else {
+        command
+    };
+    let root = std::env::current_dir().map_err(|e| format!("{label}: {e}"))?;
+    let output = render(&root, command, args).map_err(|e| format!("{label}: {e}"))?;
     let mut stdout = io::stdout().lock();
     stdout
         .write_all(output.as_bytes())
         .and_then(|()| stdout.flush())
-        .map_err(|e| format!("{command}: {e}"))
+        .map_err(|e| format!("{label}: {e}"))
 }
 
 fn render(root: &Path, command: &str, args: &[String]) -> Result<String, String> {
     let usage = match command {
-        "slice" => SLICE,
+        "slice" | "slice-batch" => SLICE,
         "compact" => COMPACT,
         _ => return Err("unknown text command".into()),
     };
@@ -45,7 +49,7 @@ fn render(root: &Path, command: &str, args: &[String]) -> Result<String, String>
             positional = true;
         } else if matches!(arg, "-h" | "--help") {
             return Ok(format!("usage: {usage}\n"));
-        } else if command != "slice" {
+        } else if command == "compact" {
             return Err(usage.into());
         } else if matches!(arg, "-N" | "--no-line-number") {
             numbers = false;
@@ -64,49 +68,121 @@ fn render(root: &Path, command: &str, args: &[String]) -> Result<String, String>
     }
 
     let root = root.canonicalize().map_err(|e| e.to_string())?;
+    if command != "compact" {
+        return render_slices(&root, &files, context, numbers, command == "slice-batch");
+    }
     let mut budget = MAX_INPUT;
     let mut output = String::new();
     let mut fold = Fold::default();
     for operand in files {
-        if command == "slice" {
-            let (name, start, end) =
-                range(operand, context).ok_or_else(|| format!("invalid spec '{operand}'"))?;
-            let mut body = String::new();
-            let total = scan(&root, name, &mut budget, |index, line| {
-                if (start..=end).contains(&index) {
-                    if numbers {
-                        append(&mut body, &format!("{index}: "))?;
-                    }
-                    append(&mut body, line)?;
-                    append(&mut body, "\n")?;
-                }
-                Ok(())
-            })?;
-            if !output.is_empty() {
-                append(&mut output, "\n")?;
-            }
-            let (last, suffix) = if start > total {
-                (end, ", past EOF")
-            } else {
-                (end.min(total), "")
-            };
-            append(
-                &mut output,
-                &format!("==> {name}:{start}-{last} (of {total}{suffix}) <==\n"),
-            )?;
-            append(&mut output, &body)?;
+        scan(&root, operand, &mut budget, 1, |_, line| {
+            fold.push(&mut output, &clean(line))
+        })?;
+    }
+    fold.flush(&mut output)?;
+    // The last logical line is terminated once, including when it is empty.
+    if output == "\n" || output.ends_with("\n\n") {
+        output.pop();
+    }
+    Ok(output)
+}
+
+struct Section<'a> {
+    name: &'a str,
+    start: usize,
+    end: usize,
+    total: usize,
+    body: String,
+}
+
+fn render_slices(
+    root: &Path,
+    files: &[&str],
+    context: usize,
+    numbers: bool,
+    batch: bool,
+) -> Result<String, String> {
+    // Keep input order for rendering. Only identical path spellings share a
+    // scan, so every distinct operand still passes through open_file.
+    let mut sections = Vec::with_capacity(files.len());
+    let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (i, operand) in files.iter().enumerate() {
+        let (name, start, end) =
+            range(operand, context).ok_or_else(|| format!("invalid spec '{operand}'"))?;
+        sections.push(Section {
+            name,
+            start,
+            end,
+            total: 0,
+            body: String::new(),
+        });
+        if let Some((_, group)) = groups.iter_mut().find(|(path, _)| *path == name) {
+            group.push(i);
         } else {
-            scan(&root, operand, &mut budget, |_, line| {
-                fold.push(&mut output, &clean(line))
-            })?;
+            groups.push((name, vec![i]));
         }
     }
-    if command == "compact" {
-        fold.flush(&mut output)?;
-        // The last logical line is terminated once, including when it is empty.
-        if output == "\n" || output.ends_with("\n\n") {
-            output.pop();
+
+    let mut budget = MAX_INPUT;
+    let mut remaining = MAX_OUTPUT;
+    for (name, mut group) in groups {
+        // Ordinary slice counts every requested range, even on a shared scan.
+        let copies = if batch { 1 } else { group.len() };
+        group.sort_unstable_by_key(|&i| sections[i].start);
+        let mut pending = group.iter().copied().peekable();
+        let mut active = Vec::new();
+        let total = scan(root, name, &mut budget, copies, |index, line| {
+            while let Some(i) = pending.next_if(|&i| sections[i].start <= index) {
+                active.push(i);
+            }
+            active.retain(|&i| sections[i].end >= index);
+            if active.is_empty() {
+                // scan still validates the unselected tail and counts lines.
+                return Ok(());
+            }
+            let prefix = if numbers {
+                format!("{index}: ")
+            } else {
+                String::new()
+            };
+            let cost = (prefix.len() + line.len() + 1) * active.len();
+            remaining = remaining.checked_sub(cost).ok_or("output exceeds 1 MiB")?;
+            for &i in &active {
+                let body = &mut sections[i].body;
+                body.push_str(&prefix);
+                body.push_str(line);
+                body.push('\n');
+            }
+            Ok(())
+        })?;
+        for i in group {
+            sections[i].total = total;
         }
+    }
+
+    // Recheck with headers and separators included before writing any bytes.
+    let mut output = String::new();
+    for Section {
+        name,
+        start,
+        end,
+        total,
+        body,
+    } in sections
+    {
+        if !output.is_empty() {
+            append(&mut output, "\n")?;
+        }
+        let (last, suffix) = if start > total {
+            (end, ", past EOF")
+        } else {
+            (end.min(total), "")
+        };
+        append(
+            &mut output,
+            &format!("==> {name}:{start}-{last} (of {total}{suffix}) <==\n"),
+        )?;
+        append(&mut output, &body)?;
     }
     Ok(output)
 }
@@ -200,16 +276,19 @@ pub(crate) fn open_file(root: &Path, name: &str) -> io::Result<File> {
     Ok(file)
 }
 
-// Count each read, including repeated ranges of the same file. Never allocate a
-// whole file or trust its initial length while another process may be writing.
+// Charge actual bytes as they arrive, without allocating a whole file or
+// trusting its initial length while another process may be writing.
 fn scan(
     root: &Path,
     name: &str,
     budget: &mut usize,
+    copies: usize,
     mut visit: impl FnMut(usize, &str) -> Result<(), String>,
 ) -> Result<usize, String> {
     let file = open_file(root, name).map_err(|e| format!("{name}: {e}"))?;
-    let mut reader = BufReader::new(file.take((*budget + 1) as u64));
+    #[cfg(test)]
+    tests::SCANS.with(|n| n.set(n.get() + 1));
+    let mut reader = BufReader::new(file.take((*budget / copies + 1) as u64));
     let mut bytes = Vec::new();
     let mut count = 0;
     loop {
@@ -222,13 +301,14 @@ fn scan(
         if read == 0 {
             return Ok(count);
         }
-        if read > *budget {
+        let charge = read * copies;
+        if charge > *budget {
             return Err("total input exceeds 16 MiB".into());
         }
         if read > MAX_LINE {
             return Err(format!("{name}: line exceeds 256 KiB"));
         }
-        *budget -= read;
+        *budget -= charge;
         let text = std::str::from_utf8(&bytes)
             .ok()
             .filter(|s| !s.contains('\0'))
@@ -338,6 +418,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    thread_local! {
+        pub(super) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     struct Fixture(PathBuf);
 
     impl Fixture {
@@ -424,6 +508,105 @@ mod tests {
                 "{spec}"
             );
         }
+    }
+
+    #[test]
+    fn slices_scan_once_per_exact_name_but_emit_in_request_order() {
+        let fix = Fixture::new();
+        fix.file("a", "一\r\n二\n三");
+        fix.file("b", "x\n");
+        for command in ["slice", "slice-batch"] {
+            SCANS.set(0);
+            assert_eq!(
+                fix.call(command, &["-C1", "a:3", "b:1-1", "a:1-2", "a:3", "a:7-9"])
+                    .unwrap(),
+                concat!(
+                    "==> a:2-3 (of 3) <==\n2: 二\n3: 三\n\n",
+                    "==> b:1-1 (of 1) <==\n1: x\n\n",
+                    "==> a:1-2 (of 3) <==\n1: 一\n2: 二\n\n",
+                    "==> a:2-3 (of 3) <==\n2: 二\n3: 三\n\n",
+                    "==> a:7-9 (of 3, past EOF) <==\n",
+                )
+            );
+            assert_eq!(SCANS.get(), 2);
+            SCANS.set(0);
+            assert_eq!(
+                fix.call(command, &["-N", "--", "a:3-3", "./a:1-1", "a:2-2"])
+                    .unwrap(),
+                concat!(
+                    "==> a:3-3 (of 3) <==\n三\n\n",
+                    "==> ./a:1-1 (of 3) <==\n一\n\n",
+                    "==> a:2-2 (of 3) <==\n二\n",
+                )
+            );
+            assert_eq!(SCANS.get(), 2);
+        }
+    }
+
+    #[test]
+    fn shared_scans_validate_the_unselected_tail_before_returning() {
+        let fix = Fixture::new();
+        fix.file("first", "valid\n");
+        for command in ["slice", "slice-batch"] {
+            let args = ["first:1-1", "tail:1-1", "tail:1-1"];
+            for invalid in [0, 0xff] {
+                fix.file("tail", [b'x', b'\n', invalid]);
+                assert!(fix.call(command, &args).unwrap_err().contains("UTF-8"));
+            }
+            fix.file("tail", format!("x\n{}\n", "a".repeat(MAX_LINE)));
+            assert!(fix.call(command, &args).unwrap_err().contains("256 KiB"));
+            assert!(
+                fix.call(command, &["first:1-1"; MAX_FILES + 1])
+                    .unwrap_err()
+                    .contains("32")
+            );
+        }
+    }
+
+    #[test]
+    fn batch_counts_distinct_spellings_and_ordinary_slice_counts_ranges() {
+        let fix = Fixture::new();
+        let line = "a".repeat(MAX_LINE - 1) + "\n";
+        fix.file("half", line.repeat(MAX_INPUT / MAX_LINE / 2));
+        fix.file("extra", "x");
+        let same = ["half:40-41"; 2];
+        assert!(fix.call("slice", &same).is_ok());
+        let err = fix
+            .call("slice", &["half:40-41", "extra:9-9", "half:40-41"])
+            .unwrap_err();
+        assert!(err.contains("16 MiB"), "{err}");
+        SCANS.set(0);
+        let reply = fix.call("slice-batch", &["half:40-41"; MAX_FILES]).unwrap();
+        assert_eq!(SCANS.get(), 1);
+        assert_eq!(reply.matches("past EOF").count(), MAX_FILES);
+        assert!(
+            fix.call("slice-batch", &["half:40-41", "./half:40-41", "half:40-41"])
+                .is_ok()
+        );
+        let err = fix
+            .call("slice-batch", &["half:40-41", "./half:40-41", "extra:9-9"])
+            .unwrap_err();
+        assert!(err.contains("16 MiB"), "{err}");
+    }
+
+    #[test]
+    fn batch_shares_the_output_limit_across_sections_and_headers() {
+        let fix = Fixture::new();
+        let line = "a".repeat(MAX_LINE - 1) + "\n";
+        fix.file("line", &line);
+        fix.file("other", &line);
+        // Four unnumbered bodies fit exactly, their headers do not.
+        let args = ["-N", "line:1", "other:1", "line:1", "other:1"];
+        assert!(
+            fix.call("slice-batch", &args)
+                .unwrap_err()
+                .contains("output")
+        );
+        assert!(
+            fix.call("slice-batch", &["line:1"; MAX_FILES])
+                .unwrap_err()
+                .contains("output")
+        );
     }
 
     #[test]
