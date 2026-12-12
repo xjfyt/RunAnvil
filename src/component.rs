@@ -212,7 +212,15 @@ fn validate_component(
     if path.parent() != Some(directory) {
         return Err(invalid(format!("{} 解析到了组件目录之外", id.filename())));
     }
-    let mut file = File::open(&path)?.take(COMPONENT_LIMIT + 1);
+    let file = File::open(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.metadata()?.permissions().mode() & 0o111 == 0 {
+            return Err(invalid(format!("{} 缺少执行权限", id.filename())));
+        }
+    }
+    let mut file = file.take(COMPONENT_LIMIT + 1);
     let mut digest = Sha256::new();
     let size = io::copy(&mut file, &mut digest)?;
     if size == 0 || size > COMPONENT_LIMIT {

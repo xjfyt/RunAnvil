@@ -71,14 +71,41 @@ impl Child {
         ))
     }
 
+    // Darwin excludes zombies from killpg1. A group whose only remaining member
+    // is the unreaped leader can return EPERM rather than ESRCH. Do not mask
+    // a denial on a live process, or reap the leader before checking the group.
+    #[cfg(target_os = "macos")]
+    fn only_exited_leader(&mut self) -> bool {
+        if !matches!(self.wait_status(), Ok(Some(_))) {
+            return false;
+        }
+        let leader = self.inner.id() as libc::pid_t;
+        let mut members = [0 as libc::pid_t; 2];
+        // SAFETY: the kernel receives the exact byte size of the writable PID
+        // array. libproc returns zero both on failure and for an empty group.
+        let (count, errno) = unsafe {
+            *libc::__error() = 0;
+            let count = libc::proc_listpgrppids(
+                leader,
+                members.as_mut_ptr().cast(),
+                std::mem::size_of_val(&members) as libc::c_int,
+            );
+            (count, *libc::__error())
+        };
+        (count == 1 && members[0] == leader) || (count == 0 && errno == 0)
+    }
+
     pub(super) fn stop(&mut self) -> io::Result<()> {
         if !self.stopped {
             // SAFETY: the process group was created for this child and its PID
             // has not been released to the OS by a reaping wait.
             if unsafe { libc::kill(-(self.inner.id() as libc::pid_t), libc::SIGKILL) } != 0 {
                 let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error);
+                match error.raw_os_error() {
+                    Some(libc::ESRCH) => {}
+                    #[cfg(target_os = "macos")]
+                    Some(libc::EPERM) if self.only_exited_leader() => {}
+                    _ => return Err(error),
                 }
             }
             self.stopped = true;

@@ -435,6 +435,18 @@ mod tests {
         assert!(!fixture.0.join("should-not-finish").exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn group_cleanup_also_stops_descendants_that_closed_their_pipes() {
+        let fixture = Fixture::new("silent-descendant");
+        let result = fixture.run(Duration::from_secs(5), 8192, &AtomicBool::new(false));
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.capture_complete);
+        assert!(fixture.0.join("descendant-started").exists());
+        std::thread::sleep(Duration::from_millis(3100));
+        assert!(!fixture.0.join("should-not-finish").exists());
+    }
+
     #[test]
     fn exited_parent_does_not_wait_for_descendant_pipe() {
         let fixture = Fixture::new("inherit");
@@ -518,12 +530,17 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(4));
                 fs::write("should-not-finish", "").unwrap();
             }
-            "inherit" => {
+            "inherit" | "silent-descendant" => {
+                let stream = if mode == "inherit" {
+                    Stdio::inherit
+                } else {
+                    Stdio::null
+                };
                 let _child = Command::new(std::env::current_exe().unwrap())
                     .args(["--ignored", "--exact", DESCENDANT, "--nocapture"])
                     .stdin(Stdio::null())
-                    .stdout(Stdio::inherit())
-                    .stderr(Stdio::inherit())
+                    .stdout(stream())
+                    .stderr(stream())
                     .spawn()
                     .unwrap();
                 assert!(wait_for_marker(Path::new("descendant-started")));
@@ -551,7 +568,10 @@ mod tests {
     #[test]
     #[ignore = "process fixture"]
     fn fixture_descendant() {
-        if matches!(fs::read_to_string("fixture-mode").as_deref(), Ok("inherit")) {
+        if matches!(
+            fs::read_to_string("fixture-mode").as_deref(),
+            Ok("inherit" | "silent-descendant")
+        ) {
             fs::write("descendant-started", "").unwrap();
             std::thread::sleep(Duration::from_secs(3));
             fs::write("should-not-finish", "").unwrap();
