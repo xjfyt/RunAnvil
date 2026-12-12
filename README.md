@@ -4,6 +4,8 @@
 
 ## 开始使用
 
+[宿主精简包](docs/03-组件来源与分发.md#宿主运行时-7z-包)使用 `runtime-v` 标签，提供六个平台的 `.7z` 文件。校验 `SHA256SUMS` 后解压，入口在 `runanvil/` 下。Windows 精简包由宿主另行提供 Coreutils。需要完整基础命令、客户端或扩展包时，请选择下述标准发行版。
+
 从 [Releases](https://github.com/xjfyt/RunAnvil/releases) 下载对应平台的基础包 `runanvil-<版本>-<平台>`，校验同一版本的 `SHA256SUMS` 后解压。保留 `components` 子目录。Windows 使用 `.\runanvil.exe`，Linux 和 macOS 使用 `./runanvil`。以下例子假设已把解压目录加入命令搜索路径。
 
 ```sh

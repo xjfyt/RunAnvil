@@ -5,7 +5,7 @@ import unittest
 
 from package import LOCK, VERSION
 from extras import LOCK as EXTRAS
-from release import RUNNERS, matrix, validate, verify
+from release import RUNNERS, matrix, validate, validate_runtime, verify
 
 
 class ReleaseTest(unittest.TestCase):
@@ -17,6 +17,42 @@ class ReleaseTest(unittest.TestCase):
         for tag in ["v1.2.03", "v1.2.3beta", "v1.2.3-beta.01", "1.2.4", "1.2.3-beta.1", "1.2.3/x"]:
             with self.assertRaises(ValueError):
                 validate(tag, "1.2.3")
+
+    def test_runtime_tags(self):
+        self.assertFalse(validate_runtime("runtime-v0.3.0", "0.3.0"))
+        self.assertTrue(validate_runtime("runtime-v0.3.0-beta.11", "0.3.0-beta.11"))
+        for tag in ["v0.3.0", "runtime-v0.3.0.1", "runtime-v0.3.0-beta.11", "runtime-v0.3.1"]:
+            with self.assertRaises(ValueError):
+                validate_runtime(tag, "0.3.0")
+
+    def test_runtime_archives(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for target in RUNNERS:
+                archive = root / f"runanvil-runtime-{VERSION}-{target}.7z"
+                data = archive.name.encode()
+                archive.write_bytes(data)
+                checksum = root / (archive.name + ".sha256")
+                checksum.write_text(f"{hashlib.sha256(data).hexdigest()}  {archive.name}\n", encoding="ascii")
+            verify(root, runtime=True)
+            self.assertEqual(len((root / "SHA256SUMS").read_text().splitlines()), 6)
+            with self.assertRaises(ValueError):
+                verify(root)
+            extra = root / "other.7z"
+            extra.touch()
+            with self.assertRaises(ValueError):
+                verify(root, runtime=True)
+            extra.unlink()
+            archive.write_bytes(b"wrong file")
+            with self.assertRaises(ValueError):
+                verify(root, runtime=True)
+            archive.write_bytes(data)
+            checksum.unlink()
+            with self.assertRaises(FileNotFoundError):
+                verify(root, runtime=True)
+            archive.unlink()
+            with self.assertRaises(FileNotFoundError):
+                verify(root, runtime=True)
 
     def test_matrix(self):
         self.assertEqual(len(matrix("all")["include"]), 6)

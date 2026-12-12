@@ -35,10 +35,19 @@ def matrix(target):
                          for name, runner in RUNNERS.items() if target in ("all", name)]}
 
 
-def verify(directory):
+def validate_runtime(tag, version=VERSION):
+    if tag != "runtime-v" + version:
+        raise ValueError("runtime tag must match Cargo.toml")
+    return validate(tag.removeprefix("runtime-"), version)
+
+
+def verify(directory, *, runtime=False):
     checksums = []
     expected = set()
     for target in RUNNERS:
+        if runtime:
+            expected.add(f"runanvil-runtime-{VERSION}-{target}.7z")
+            continue
         ext = ".zip" if target.startswith("windows-") else ".tar.gz"
         for prefix in ("runanvil", "runanvil-extras"):
             expected.add(f"{prefix}-{VERSION}-{target}{ext}")
@@ -59,12 +68,14 @@ def verify(directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--verify", type=Path)
+    parser.add_argument("--runtime", action="store_true")
     args = parser.parse_args()
     if args.verify:
-        verify(args.verify)
+        verify(args.verify, runtime=args.runtime)
     else:
         pushed = os.environ["GITHUB_EVENT_NAME"] == "push"
-        pre = pushed and validate(os.environ["GITHUB_REF_NAME"])
+        check_tag = validate_runtime if args.runtime else validate
+        pre = pushed and check_tag(os.environ["GITHUB_REF_NAME"])
         jobs = matrix("all" if pushed else os.environ.get("BUILD_TARGET", "all"))
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as out:
             print("matrix=" + json.dumps(jobs), file=out)
