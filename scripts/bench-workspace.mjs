@@ -56,6 +56,15 @@ try {
       names.push(file);
     }
   }
+  const source = [];
+  const declarations = [];
+  for (let i = 0; i < 80; i++) {
+    const label = 'fn step_' + i + '(v: usize) -> usize';
+    declarations.push('sample.rs:' + (source.length + 1) + ': ' + label);
+    source.push(label + ' {', ...Array(10).fill('    let v = v.saturating_add(1);'), '    v', '}');
+  }
+  const code = source.join('\n') + '\n';
+  fs.writeFileSync(path.join(root, 'sample.rs'), code);
   const full = handshake(false);
   const small = handshake(true);
   assert.deepEqual(small.session, full.session);
@@ -74,6 +83,19 @@ try {
     assert.ok(text.endsWith('\n'));
     assert.deepEqual(text.slice(0, -1).split('\n').sort(), names);
   });
+  const paths = new Set(names);
+  task('files --limit 20', ['exec', '--', 'files', '--limit', '20', ...files], text => {
+    assert.ok(text.endsWith('\n'));
+    const subset = text.slice(0, -1).split('\n');
+    assert.equal(subset.length, 20);
+    assert.equal(new Set(subset).size, subset.length);
+    assert.ok(subset.every(name => paths.has(name)));
+  });
+  task('files --sort path --limit 20', ['exec', '--', 'files', '--sort', 'path', '--limit', '20', ...files],
+    text => assert.equal(text, names.slice(0, 20).join('\n') + '\n'));
+  task('cat', ['exec', '--', 'cat', 'sample.rs'], text => assert.equal(text, code));
+  task('outline --symbols', ['exec', '--', 'outline', '--symbols', 'sample.rs'],
+    text => assert.equal(text, declarations.join('\n') + '\n'));
   task('files --quiet', ['exec', '--', 'files', '--quiet', ...files], text => assert.equal(text, ''));
   assert.equal(call(exe, ['exec', '--', 'files', '--quiet', '--ext', 'absent', 'src'], 1).bytes, 0);
   task('slice', ['exec', '--', 'slice', ...ranges], checkSlice);
