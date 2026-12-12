@@ -67,8 +67,9 @@
         "sha256": "0f02e6000a8c896cd254cf4dccc7da1e604e77a32c6783609eed5e4cb07785e3"
       },
       "jq": {
-        "url": "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-macos-amd64",
-        "sha256": "e94b266e3c26690550006abe63152b782280f4e14374accdf04cbde844f00bc0"
+        "url": "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-1.8.2.tar.gz",
+        "sha256": "71b8d6e8f5fe81f6c6d0d110e3892251f6ce76ed095abd315e26e6e1193af3af",
+        "build": "macos-source"
       }
     },
     "macos-aarch64": {
@@ -81,8 +82,9 @@
         "sha256": "81bf98a16d3d7230e4a9123fcede243d71ea31a577113476ed43f1cdf4773162"
       },
       "jq": {
-        "url": "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-macos-arm64",
-        "sha256": "2d75340ba57a4b4b4c8708a21c2dc8e958a48aaa8bba13b27f77f6e4c0eca07e"
+        "url": "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-1.8.2.tar.gz",
+        "sha256": "71b8d6e8f5fe81f6c6d0d110e3892251f6ce76ed095abd315e26e6e1193af3af",
+        "build": "macos-source"
       }
     }
   },

@@ -1,0 +1,246 @@
+// Usage: node scripts/test-client.mjs <staged runanvil> [--packaged]
+import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { mock } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+if (process.argv[2] === '--fixture') {
+  await fixture(process.argv[3]);
+} else {
+  const executable = fs.realpathSync(process.argv[2]);
+  const clientFile = process.argv[3] === '--packaged'
+    ? pathToFileURL(path.join(path.dirname(executable), 'clients', 'node', 'runanvil.mjs'))
+    : new URL('../clients/node/runanvil.mjs', import.meta.url);
+  const { openRunAnvil } = await import(clientFile);
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'runanvil client '));
+  try {
+    await tests(openRunAnvil, executable, root);
+  } finally {
+    for (const file of ['样本.txt', 'bytes.bin', 'controls.bin']) {
+      fs.rmSync(path.join(root, file), { force: true });
+    }
+    fs.rmdirSync(root);
+  }
+}
+
+async function tests(open, executable, root) {
+  let passed = 0;
+  async function scenario(label, fn) {
+    await fn();
+    console.log('PASS ' + label);
+    passed++;
+  }
+  const connect = (options = {}) => open({ executable, root, ...options });
+  const echo = text => ({ argv: ['echo', text] });
+  const slow = { argv: ['sleep', '30'] };
+  await scenario('trusted paths, bounded options and startup failure', async () => {
+    await assert.rejects(connect({ executable: 'runanvil' }), TypeError);
+    await assert.rejects(connect({ root: '.' }), TypeError);
+    await assert.rejects(connect({ executable: path.join(root, 'missing') }), { code: 'disconnected' });
+    await assert.rejects(connect({ concurrency: 5 }), RangeError);
+    await assert.rejects(connect({ maxQueue: -1 }), RangeError);
+  });
+  await scenario('one worker, concurrent calls, nonzero exits and protocol errors', async () => {
+    await using client = await connect();
+    const pid = client.pid;
+    assert.ok(pid > 0);
+    assert.equal(client.serverInfo.name, 'RunAnvil');
+    const marker = 'literal $x | & 中文';
+    const inputs = Array.from({ length: 20 }, (_, i) => marker + i);
+    const values = await Promise.all(inputs.map(text => client.execute(echo(text))));
+    assert.deepEqual(values.map(row => row.stdout), inputs.map(text => text + '\n'));
+    assert.ok(values.every(row => row.stdoutBase64 === undefined));
+    assert.equal((await client.execute({ argv: ['false'] })).exitCode, 1);
+    await assert.rejects(client.execute({ script: 'echo x' }), { code: 'scripts_disabled', sent: false });
+    await assert.rejects(client.execute({ argv: ['__bad__'] }), { code: 'rpc_error', rpcCode: -32010, sent: true });
+    await assert.rejects(client.execute({ argv: ['cat', 'none'], extra: true }), TypeError);
+    await assert.rejects(client.execute(echo('x'.repeat(65536))), { code: 'frame_too_large', sent: false });
+    assert.equal((await client.execute(echo('still alive'))).stdout, 'still alive\n');
+    assert.equal(client.pid, pid);
+  });
+  await scenario('UTF-8, raw bytes, truncation and large fragmented replies', async () => {
+    await using client = await connect();
+    fs.writeFileSync(path.join(root, '样本.txt'), '中文数据\n');
+    const bytes = Buffer.from([0, 255, 1, 2, 13, 10]);
+    fs.writeFileSync(path.join(root, 'bytes.bin'), bytes);
+    fs.writeFileSync(path.join(root, 'controls.bin'), Buffer.alloc(160 * 1024));
+    const literal = await client.execute({ argv: ['cat', '样本.txt'] });
+    assert.equal(literal.stdout, '中文数据\n');
+    const binary = await client.execute({ argv: ['cat', 'bytes.bin'] });
+    assert.equal(binary.stdout, undefined);
+    assert.deepEqual(Buffer.from(binary.stdoutBase64, 'base64'), bytes);
+    const partial = await client.execute({ ...echo('中'), maxOutputBytes: 1 });
+    assert.equal(partial.stdoutBase64, '5A==');
+    assert.equal(partial.stdoutTruncated, true);
+    const full = await client.execute({
+      argv: ['cat', 'controls.bin'], outputFormat: 'full', maxOutputBytes: 200 * 1024,
+    });
+    assert.equal(full.stdoutText, '\0'.repeat(160 * 1024));
+    assert.equal(full.stdoutTruncated, false);
+    assert.deepEqual(Buffer.from(full.stdoutBase64, 'base64'), Buffer.alloc(160 * 1024));
+  });
+  await scenario('explicit script permission and actual shell receipt', async () => {
+    await using client = await connect({ allowScripts: true });
+    const receipt = await client.execute({ script: "printf '%s' 'two words'" });
+    assert.equal(receipt.stdout, 'two words');
+    assert.equal(receipt.exitCodeScope, 'shell');
+    assert.equal(receipt.exitCode, 0);
+  });
+  await scenario('queue limits, deadlines and abort before or after dispatch', async () => {
+    await using client = await connect({ concurrency: 1, maxQueue: 1 });
+    const aborted = AbortSignal.abort();
+    await assert.rejects(client.execute(slow, { signal: aborted }), { code: 'aborted', sent: false });
+    const active = new AbortController();
+    const first = assert.rejects(client.execute(slow, { signal: active.signal }), { code: 'aborted', sent: true });
+    const queued = new AbortController();
+    const second = assert.rejects(client.execute(slow, { signal: queued.signal }), { code: 'aborted', sent: false });
+    await assert.rejects(client.execute(slow), { code: 'queue_full', sent: false });
+    queued.abort();
+    await second;
+    await assert.rejects(client.execute(slow, { deadlineMs: 40 }), { code: 'deadline_exceeded', sent: false });
+    active.abort();
+    await first;
+    assert.equal((await client.execute(echo('reused'))).stdout, 'reused\n');
+    await assert.rejects(client.execute(slow, { deadlineMs: 100 }), { code: 'deadline_exceeded', sent: true });
+    const timeout = await client.execute({ ...slow, timeoutMs: 100 });
+    assert.equal(timeout.termination, 'timedOut');
+    assert.equal(timeout.captureComplete, false);
+  });
+  await scenario('close rejects queued and sent work, waits for exit and is idempotent', async () => {
+    const client = await connect({ concurrency: 1 });
+    const active = assert.rejects(client.execute(slow), { code: 'closed', sent: true });
+    const queued = assert.rejects(client.execute(slow), { code: 'closed', sent: false });
+    assert.equal(client.close(), client.close());
+    await Promise.all([active, queued]);
+    assert.deepEqual(await client.closed, { code: 0, signal: null, forced: false });
+    await assert.rejects(client.execute(echo('late')), { code: 'closed', sent: false });
+  });
+
+  // Test only: replace spawn with a disposable subprocess speaking the wire protocol.
+  async function peer(mode, run) {
+    const original = childProcess.spawn;
+    const spawns = [];
+    let paused = false;
+    const patch = mock.method(childProcess, 'spawn', () => {
+      const child = original(process.execPath, [fileURLToPath(import.meta.url), '--fixture', mode], {
+        stdio: ['pipe', 'pipe', 'inherit'], cwd: root, windowsHide: true,
+      });
+      spawns.push(child);
+      if (mode === 'pressure') {
+        const send = child.stdin.write.bind(child.stdin);
+        child.stdin.write = frame => {
+          if (JSON.parse(frame).method === 'execute' && !paused) {
+            paused = true;
+            send(frame);
+            return false;
+          }
+          return send(frame);
+        };
+      }
+      return child;
+    });
+    try {
+      await run(spawns);
+      assert.equal(spawns.length, 1, 'client restarted the worker');
+    } finally {
+      patch.mock.restore();
+      for (const child of spawns) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+  }
+  await scenario('out-of-order IDs, split UTF-8 frames and multiple responses per chunk', () =>
+    peer('reverse', async () => {
+      await using client = await connect();
+      const results = await Promise.all(['一', '二'].map(text => client.execute(echo(text))));
+      assert.deepEqual(results.map(r => r.stdout), ['一', '二']);
+    }));
+  await scenario('no write during backpressure, queue expiry and drain recovery', () =>
+    peer('pressure', async spawns => {
+      await using client = await connect({ maxQueue: 1 });
+      assert.equal((await client.execute(echo('first'))).stdout, 'first');
+      await assert.rejects(client.execute(echo('expired'), { deadlineMs: 30 }),
+        { code: 'deadline_exceeded', sent: false });
+      const next = client.execute(echo('next'));
+      await assert.rejects(client.execute(echo('too many')), { code: 'queue_full', sent: false });
+      spawns[0].stdin.emit('drain');
+      assert.equal((await next).stdout, 'next');
+    }));
+  for (const [mode, code] of [
+    ['broken', 'protocol_error'], ['wrong-id', 'protocol_error'], ['oversized', 'protocol_error'],
+    ['eof', 'disconnected'],
+  ]) {
+    await scenario(mode + ' fails sent and queued requests without replay', () =>
+      peer(mode, async () => {
+        await using client = await connect({ concurrency: 1 });
+        await Promise.all([
+          assert.rejects(client.execute(echo('sent')), { code, sent: true }),
+          assert.rejects(client.execute(echo('queued')), { code, sent: false }),
+        ]);
+        await client.closed;
+        await assert.rejects(client.execute(slow), { code: 'closed', sent: false });
+      }));
+  }
+  await scenario('incompatible handshake and stalled startup', async () => {
+    await peer('incompatible', () => assert.rejects(connect(), { code: 'incompatible' }));
+    await peer('stalled', () => assert.rejects(connect({ startupTimeoutMs: 120 }), { code: 'deadline_exceeded' }));
+  });
+  await scenario('cancel acknowledgement alone does not release the slot', () =>
+    peer('abandoned', async () => {
+      await using client = await connect({ concurrency: 1 });
+      await assert.rejects(client.execute(slow, { deadlineMs: 40 }), { code: 'deadline_exceeded', sent: true });
+      await assert.rejects(client.execute(echo('queued')), { code: 'disconnected', sent: false });
+      assert.equal((await client.closed).forced, false);
+    }));
+  await scenario('bounded shutdown when a peer ignores EOF', () =>
+    peer('ignore-eof', async () => {
+      await using client = await connect();
+      assert.equal((await client.close()).forced, true);
+    }));
+  console.log('Node client checks passed: ' + passed);
+}
+
+async function fixture(mode) {
+  const replies = [];
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method, params } = JSON.parse(line);
+    const frame = result => JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n';
+    if (method === 'initialize') {
+      if (mode !== 'stalled') process.stdout.write(frame({
+        protocolVersion: 1, serverInfo: { name: 'RunAnvil' },
+        capabilities: {
+          executionEnabled: mode !== 'incompatible', outputFormats: ['compact'],
+          maxConcurrentRequests: 4, maxRequestBytes: 65536,
+        },
+      }));
+      continue;
+    }
+    if (method === 'cancel') {
+      process.stdout.write(frame({ cancelled: true }));
+      continue;
+    }
+    const result = frame({
+      stdout: params.argv[1], stderr: '', exitCode: 0, exitCodeScope: 'process', termination: 'exited',
+      backend: 'native', stdoutTruncated: false, stderrTruncated: false, captureComplete: true,
+    });
+    if (mode === 'eof') process.exit(7);
+    if (mode === 'oversized') process.stdout.write(Buffer.alloc(16 * 1024 * 1024 + 1, 65));
+    if (mode === 'broken') process.stdout.write('{invalid\n');
+    if (mode === 'wrong-id') process.stdout.write(JSON.stringify({ ...JSON.parse(result), id: 'bad' }) + '\n');
+    if (mode === 'pressure' || (mode === 'abandoned' && params.argv[0] !== 'sleep')) process.stdout.write(result);
+    if (mode === 'reverse') {
+      replies.unshift(result);
+      if (replies.length === 2) {
+        const data = Buffer.from(replies.join(''));
+        const split = data.indexOf(Buffer.from('二')) + 1;
+        process.stdout.write(data.subarray(0, split));
+        await delay(10);
+        process.stdout.write(data.subarray(split));
+      }
+    }
+  }
+  if (mode === 'ignore-eof') await delay(30_000);
+}

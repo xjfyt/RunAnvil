@@ -37,10 +37,18 @@ def matrix(target):
 
 def verify(directory):
     checksums = []
+    expected = set()
     for target in RUNNERS:
         ext = ".zip" if target.startswith("windows-") else ".tar.gz"
-        name = f"runanvil-{VERSION}-{target}{ext}"
+        for prefix in ("runanvil", "runanvil-extras"):
+            expected.add(f"{prefix}-{VERSION}-{target}{ext}")
+    allowed = expected | {name + ".sha256" for name in expected} | {"SHA256SUMS"}
+    if any(p.is_symlink() or not p.is_file() or p.name not in allowed for p in directory.iterdir()):
+        raise ValueError("unexpected release file")
+    for name in sorted(expected):
         archive = directory / name
+        if not archive.stat().st_size:
+            raise ValueError(f"empty archive: {name}")
         checksum = f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {name}\n"
         if checksum != (directory / (name + ".sha256")).read_text(encoding="utf8"):
             raise ValueError(f"invalid archive checksum: {name}")

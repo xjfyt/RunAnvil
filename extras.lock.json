@@ -1,0 +1,112 @@
+{
+  "schemaVersion": 1,
+  "versions": {
+    "goawk": "1.33.0",
+    "astgrep": "0.51.3",
+    "fdfind": "10.5.2",
+    "jqfull": "1.8.2"
+  },
+  "platforms": {
+    "windows-x86_64": {
+      "astgrep": {
+        "url": "https://github.com/ast-grep/ast-grep/releases/download/0.51.3/app-x86_64-pc-windows-msvc.zip",
+        "sha256": "1f27ff60ee033bdfe5d7ea781a869e410b2d882d6c84a6afea8280fc4bbf0716"
+      },
+      "goawk": {
+        "url": "https://github.com/benhoyt/goawk/releases/download/v1.33.0/goawk_v1.33.0_windows_amd64.zip",
+        "sha256": "adc27b98131d4778e10f1c3003def802d3f605f324f1c1d7ea82378f2de0e199"
+      },
+      "fdfind": {
+        "url": "https://github.com/sharkdp/fd/releases/download/v10.5.2/fd-v10.5.2-x86_64-pc-windows-msvc.zip",
+        "sha256": "7edac75ef96b7e9a01ebb251a21ee86ea365a09adcfb865f1ec3346a906153b6"
+      },
+      "jqfull": {
+        "url": "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-windows-amd64.exe",
+        "sha256": "a6fc67fedaf9128a3309a1e2ebb8b986aeccf70122ee46d2cb4849e423f0c627"
+      }
+    },
+    "windows-aarch64": {
+      "astgrep": {
+        "url": "https://github.com/ast-grep/ast-grep/releases/download/0.51.3/app-aarch64-pc-windows-msvc.zip",
+        "sha256": "6a0f389cd8bbf15ff29231fedf728c08e1be414ffc88389d03732415c4110c5e"
+      },
+      "goawk": {
+        "url": "https://github.com/benhoyt/goawk/archive/0ab4f2e897e874c43835502f186b387a90721b41.zip",
+        "build": "go1.27.5",
+        "sha256": "9d6378303f44304d215229920f007ec6a3974a5b334af3c76d9822e123624e8c"
+      },
+      "fdfind": {
+        "url": "https://github.com/sharkdp/fd/releases/download/v10.5.2/fd-v10.5.2-aarch64-pc-windows-msvc.zip",
+        "sha256": "0ee570ad513e6e1909642dbd79bf7177cf3457652e912c27726582c0f49df86e"
+      },
+      "jqfull": {
+        "url": "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-windows-arm64.exe",
+        "sha256": "083b5377392bc57cf27052b6d20a2d927770683bca844632901ff38b4b7b0ac7"
+      }
+    },
+    "linux-x86_64": {
+      "astgrep": {
+        "url": "https://files.pythonhosted.org/packages/27/68/3ca6c654dccc5ee792bec196e76fb419ed641cba98f165ff149e457d813b/ast_grep_cli-0.51.3-py3-none-manylinux_2_28_x86_64.whl",
+        "sha256": "c66a670ec71850bbdd01d5c519f4dad4a1c42194226225a2ee600a9ea6a6bdc7"
+      },
+      "goawk": {
+        "url": "https://github.com/benhoyt/goawk/releases/download/v1.33.0/goawk_v1.33.0_linux_amd64.tar.gz",
+        "sha256": "c45333fc9963aa8e954e459bc2ffd77d4efdbd4e60e037675727fc7ed5b53df8"
+      }
+    },
+    "linux-aarch64": {
+      "astgrep": {
+        "url": "https://files.pythonhosted.org/packages/87/a1/045a6ad3de14e517d1ee13f3ef71543414b12e733c604718717da3e51cba/ast_grep_cli-0.51.3-py3-none-manylinux_2_28_aarch64.whl",
+        "sha256": "cd68636516f9d131b908016ab6514057fba31401f81022c8df7385fdd308ff89"
+      },
+      "goawk": {
+        "url": "https://github.com/benhoyt/goawk/releases/download/v1.33.0/goawk_v1.33.0_linux_arm64.tar.gz",
+        "sha256": "16e82ef66061650036dc41b2048d3fb4a3d767fd7f7bb64ec1d13e2bb0902abb"
+      }
+    },
+    "macos-x86_64": {
+      "astgrep": {
+        "url": "https://github.com/ast-grep/ast-grep/releases/download/0.51.3/app-x86_64-apple-darwin.zip",
+        "sha256": "af04ed50179e51316a0139b8bb39502a3841d6c8e9fd9a4bac40987a8c7c3acd"
+      },
+      "goawk": {
+        "url": "https://github.com/benhoyt/goawk/releases/download/v1.33.0/goawk_v1.33.0_darwin_amd64.tar.gz",
+        "sha256": "d5e5720d908b0d95e8a35ddc990f904910cc2e7af14a0ff0a8a9ece1a8e3e3e5"
+      }
+    },
+    "macos-aarch64": {
+      "astgrep": {
+        "url": "https://github.com/ast-grep/ast-grep/releases/download/0.51.3/app-aarch64-apple-darwin.zip",
+        "sha256": "7954eab1e2803d1485f263377be7f359db6d3915312b5d773cd575eb009330b1"
+      },
+      "goawk": {
+        "url": "https://github.com/benhoyt/goawk/releases/download/v1.33.0/goawk_v1.33.0_darwin_arm64.tar.gz",
+        "sha256": "92459e181bd082af29d2ccdc998b0f797f44e54a90fe0bd32ae8c0e0f8c7f2d1"
+      }
+    }
+  },
+  "notices": {
+    "astgrep": {
+      "url": "https://raw.githubusercontent.com/ast-grep/ast-grep/22d84c44939dd93a128d2b29fd860563d86d4d92/LICENSE",
+      "sha256": "81471889c77b2161a3e4dcdb1b2e6ca382e485766132d92d5fe1d7497e7dd2d9"
+    },
+    "goawk": {
+      "url": "https://raw.githubusercontent.com/benhoyt/goawk/0ab4f2e897e874c43835502f186b387a90721b41/LICENSE.txt",
+      "sha256": "b4140c3fc88007a9fef095447104c8977a3a1c728f485d231b56f73425e6cdce"
+    },
+    "goawk-go": {
+      "url": "https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    },
+    "jqfull": {
+      "url": "https://raw.githubusercontent.com/jqlang/jq/jq-1.8.2/COPYING",
+      "sha256": "ad2b4a266b2268939c1446979759706077421cf906a203aa188c6f396e8cfd74"
+    },
+    "astgrep-option-ext": {
+      "url": "https://raw.githubusercontent.com/soc/option-ext/272f22fc9ea1ac6b08f01704af52c4ac338df4e2/LICENSE.txt",
+      "sha256": "66a3107d5ad6a058aab753eaac2047ccb2ed0e39465dd0fe5844da3e300d5172",
+      "source": "https://crates.io/api/v1/crates/option-ext/0.2.0/download",
+      "sourceSha256": "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
+    }
+  }
+}

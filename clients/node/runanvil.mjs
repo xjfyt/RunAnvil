@@ -1,0 +1,267 @@
+// A local v1 JSON-RPC connection. One trusted root and one child per client.
+import childProcess from 'node:child_process';
+import { isAbsolute } from 'node:path';
+
+const MAX_REQUEST = 64 * 1024;
+// Both streams may contain 1 MiB of JSON-escaped control characters and Base64.
+const MAX_REPLY = 16 * 1024 * 1024;
+const GRACE_MS = 3_000;
+const FIELDS = new Set(['argv', 'script', 'cwd', 'timeoutMs', 'maxOutputBytes', 'outputFormat']);
+
+export class RunAnvilError extends Error {
+  constructor(code, message, sent = false, rpc) {
+    super(message);
+    this.name = 'RunAnvilError';
+    this.code = code;
+    this.sent = sent; // The server may have acted even if the reply was lost.
+    if (rpc) {
+      this.rpcCode = rpc.code;
+      this.data = rpc.data;
+    }
+  }
+}
+
+function integer(value, min, max, name) {
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new RangeError(name + ' must be an integer in [' + min + ', ' + max + ']');
+  }
+  return value;
+}
+
+// A response can span arbitrary UTF-8 boundaries. Limit memory before decoding.
+function frames(onFrame) {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let partial = Buffer.alloc(0);
+  let used = 0;
+  return bytes => {
+    let offset = 0;
+    while (offset < bytes.length) {
+      const lf = bytes.indexOf(10, offset);
+      const part = bytes.subarray(offset, lf < 0 ? bytes.length : lf);
+      offset += part.length + 1;
+      const size = used + part.length;
+      if (size > MAX_REPLY) throw new Error('oversized reply');
+      if (used || lf < 0) {
+        if (size > partial.length) {
+          const next = Buffer.allocUnsafe(Math.max(size, Math.min(MAX_REPLY, partial.length * 2)));
+          partial.copy(next, 0, 0, used);
+          partial = next;
+        }
+        part.copy(partial, used);
+        if (lf < 0) {
+          used = size;
+          return;
+        }
+      }
+      const frame = used ? partial.subarray(0, size) : part;
+      used = 0;
+      if (partial.length > MAX_REQUEST) partial = Buffer.alloc(0);
+      onFrame(JSON.parse(decoder.decode(frame)));
+    }
+  };
+}
+
+function validateReceipt(value, format) {
+  const stream = key => {
+    const text = typeof value[key] === 'string';
+    const bytes = typeof value[key + 'Base64'] === 'string';
+    return typeof value[key + 'Truncated'] === 'boolean'
+      && (format === 'compact' ? text !== bytes : bytes);
+  };
+  return value && ['exited', 'timedOut', 'cancelled'].includes(value.termination)
+    && (value.exitCode === null || Number.isInteger(value.exitCode))
+    && ['process', 'shell'].includes(value.exitCodeScope)
+    && typeof value.captureComplete === 'boolean' && typeof value.backend === 'string'
+    && stream('stdout') && stream('stderr');
+}
+
+/**
+ * Open one local execution session. Call close() in finally, or use await using.
+ * Paths must be absolute. Keep sessions separate across trust boundaries.
+ */
+export async function openRunAnvil({
+  executable, root, allowScripts = false, concurrency = 4, maxQueue = 32,
+  startupTimeoutMs = 10_000,
+}) {
+  if (!isAbsolute(executable) || !isAbsolute(root)) throw new TypeError('absolute paths required');
+  if (typeof allowScripts !== 'boolean') throw new TypeError('allowScripts must be boolean');
+  integer(concurrency, 1, 4, 'concurrency');
+  integer(maxQueue, 0, 256, 'maxQueue');
+  integer(startupTimeoutMs, 1, 300_000, 'startupTimeoutMs');
+
+  const args = ['--root', root, 'serve', 'stdio', '--allow-execution'];
+  if (allowScripts && process.platform !== 'win32') args.push('--allow-scripts');
+  const proc = childProcess.spawn(executable, args, {
+    cwd: root, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  const pending = new Map();
+  const waiting = [];
+  const closed = Promise.withResolvers();
+  let id = 0;
+  let maxBytes = MAX_REQUEST;
+  let blocked = false;
+  let stopped = false;
+  let forced = false;
+  let killTimer;
+
+  function clean(job) {
+    clearTimeout(job.timer);
+    job.signal?.removeEventListener('abort', job.abort);
+  }
+
+  function stop(code, reason) {
+    if (stopped) return;
+    stopped = true;
+    for (const job of [...pending.values(), ...waiting]) {
+      clean(job);
+      job.reject(new RunAnvilError(code, reason, pending.has(job.id)));
+    }
+    pending.clear();
+    waiting.length = 0;
+    proc.stdin.end();
+    killTimer = setTimeout(() => {
+      forced = true;
+      proc.kill('SIGKILL');
+      proc.stdin.destroy();
+      proc.stdout.destroy();
+    }, GRACE_MS);
+  }
+
+  function pump() {
+    while (!stopped && !blocked && waiting.length) {
+      const job = waiting[0];
+      if (job.method !== 'cancel' && pending.size >= concurrency) return;
+      if (performance.now() >= job.expires) {
+        job.expire();
+        continue;
+      }
+      waiting.shift();
+      pending.set(job.id, job);
+      try {
+        blocked = !proc.stdin.write(job.frame);
+      } catch {
+        stop('disconnected', 'cannot write to runtime');
+      }
+    }
+  }
+
+  function request(method, params, deadlineMs, signal) {
+    if (stopped) throw new RunAnvilError('closed', 'client is closed');
+    if (signal?.aborted) throw new RunAnvilError('aborted', 'request aborted');
+    if (method === 'execute' && (blocked || pending.size >= concurrency) && waiting.length >= maxQueue) {
+      throw new RunAnvilError('queue_full', 'client queue is full');
+    }
+    const frame = JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params });
+    if (Buffer.byteLength(frame) > maxBytes) throw new RunAnvilError('frame_too_large', 'request exceeds frame limit');
+    const job = {
+      ...Promise.withResolvers(), method, id, signal, format: params.outputFormat,
+      frame: frame + '\n', expires: performance.now() + deadlineMs,
+    };
+    function cancel(code) {
+      if (method !== 'execute') {
+        stop(code, method + ' deadline exceeded');
+        return;
+      }
+      clean(job);
+      const sent = pending.has(job.id);
+      job.reject(new RunAnvilError(code, 'execution ' + code, sent));
+      if (!sent) {
+        waiting.splice(waiting.indexOf(job), 1);
+        return;
+      }
+      // Keep the original slot until the terminal receipt arrives. A cancel
+      // acknowledgement only confirms the server received the cancellation.
+      job.timer = setTimeout(() => stop('disconnected', 'execution did not settle'), GRACE_MS);
+      request('cancel', { requestId: job.id }, GRACE_MS)
+        .catch(() => stop('disconnected', 'cancellation failed'));
+    }
+    job.expire = () => cancel('deadline_exceeded');
+    job.abort = () => cancel('aborted');
+    signal?.addEventListener('abort', job.abort, { once: true });
+    job.timer = setTimeout(job.expire, deadlineMs);
+    if (method === 'cancel') waiting.unshift(job);
+    else waiting.push(job);
+    pump();
+    return job.promise;
+  }
+
+  const receive = frames(reply => {
+    if (stopped) return;
+    const job = pending.get(reply?.id);
+    const { result, error } = reply;
+    if (!job || reply.jsonrpc !== '2.0' || (result === undefined) === (error === undefined)
+      || (error !== undefined && (!Number.isInteger(error?.code) || typeof error.message !== 'string'))
+      || (!error && job.method === 'execute' && !validateReceipt(result, job.format))
+      || (!error && job.method === 'cancel' && typeof result?.cancelled !== 'boolean')) {
+      throw new Error('invalid response');
+    }
+    clean(job);
+    pending.delete(job.id);
+    if (error) job.reject(new RunAnvilError('rpc_error', error.message, true, error));
+    else job.resolve(result);
+    pump();
+  });
+  proc.stdout.on('data', chunk => {
+    if (stopped) return;
+    try { receive(chunk); } catch { stop('protocol_error', 'invalid JSON-RPC reply'); }
+  });
+  proc.stdin.on('drain', () => { blocked = false; pump(); });
+  for (const emitter of [proc, proc.stdin, proc.stdout]) {
+    emitter.on('error', error => stop('disconnected', error.message));
+  }
+  proc.stdout.on('end', () => stop('disconnected', 'runtime ended the connection'));
+  proc.once('close', (code, signal) => {
+    stop('disconnected', 'runtime exited');
+    clearTimeout(killTimer);
+    closed.resolve({ code, signal, forced });
+  });
+  const close = () => {
+    stop('closed', 'client closed');
+    return closed.promise;
+  };
+
+  let init;
+  try {
+    init = await request('initialize', { protocolVersion: 1 }, startupTimeoutMs);
+    const caps = init?.capabilities;
+    if (init?.protocolVersion !== 1 || init.serverInfo?.name !== 'RunAnvil'
+      || caps?.executionEnabled !== true || !Array.isArray(caps.outputFormats)
+      || !caps.outputFormats.includes('compact') || !Number.isSafeInteger(caps.maxConcurrentRequests)
+      || caps.maxConcurrentRequests < 1 || !Number.isSafeInteger(caps.maxRequestBytes)
+      || caps.maxRequestBytes < 128 || (allowScripts && !(caps.scriptsEnabled
+        ?? (process.platform === 'win32' && caps.runtime?.components?.fastsh?.configured)))) {
+      throw new RunAnvilError('incompatible', 'runtime does not support the requested session');
+    }
+    concurrency = Math.min(concurrency, caps.maxConcurrentRequests);
+    maxBytes = Math.min(maxBytes, caps.maxRequestBytes);
+    if (stopped) throw new RunAnvilError('disconnected', 'runtime ended during startup');
+  } catch (error) {
+    await close();
+    throw error;
+  }
+
+  async function execute(params, { signal, deadlineMs } = {}) {
+    if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('expected AbortSignal');
+    if (!params || Object.keys(params).some(key => !FIELDS.has(key))) throw new TypeError('invalid execute parameters');
+    const options = { outputFormat: 'compact', ...params };
+    if ((options.script === undefined) === (options.argv === undefined)) throw new TypeError('pass argv or script');
+    if (options.script !== undefined) {
+      if (!allowScripts) throw new RunAnvilError('scripts_disabled', 'open with allowScripts: true');
+      if (typeof options.script !== 'string') throw new TypeError('expected script string');
+    } else {
+      if (!Array.isArray(options.argv) || options.argv.length > 512) throw new TypeError('invalid argv');
+      options.argv = [...options.argv];
+      if (options.argv.some(arg => typeof arg !== 'string')) throw new TypeError('expected string arguments');
+    }
+    if (options.cwd !== undefined && typeof options.cwd !== 'string') throw new TypeError('expected cwd string');
+    if (options.maxOutputBytes !== undefined) integer(options.maxOutputBytes, 0, 1_048_576, 'maxOutputBytes');
+    if (!['compact', 'full'].includes(options.outputFormat)) throw new TypeError('invalid output format');
+    const budget = integer(options.timeoutMs ?? 60_000, 1, 300_000, 'timeoutMs');
+    const deadline = integer(deadlineMs ?? budget + 5_000, 1, 600_000, 'deadlineMs');
+    return request('execute', options, deadline, signal);
+  }
+  return {
+    pid: proc.pid, serverInfo: init.serverInfo, capabilities: init.capabilities,
+    execute, close, closed: closed.promise, [Symbol.asyncDispose]: close,
+  };
+}

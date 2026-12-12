@@ -25,9 +25,10 @@ async function bounded(promise, label) {
 }
 
 class Client {
-  constructor(exe, root, protocol, enabled) {
+  constructor(exe, root, protocol, enabled, scripts) {
     const args = ['--root', root, 'serve', protocol];
     if (enabled) args.push('--allow-execution');
+    if (scripts && !windows) args.push('--allow-scripts');
     this.child = spawn(exe, args, { cwd: root, windowsHide: true });
     this.lines = createInterface({
       input: this.child.stdout,
@@ -128,10 +129,10 @@ function receipt(response, expectError = false) {
 
 async function tests(exe, fixtures) {
   let passed = 0;
-  async function scenario(label, protocol, enabled, body) {
+  async function scenario(label, protocol, enabled, body, { scripts = false } = {}) {
     const root = path.join(fixtures, label);
     await fs.mkdir(root);
-    const client = new Client(exe, root, protocol, enabled);
+    const client = new Client(exe, root, protocol, enabled, scripts);
     try {
       await body(client, root);
       console.log('PASS ' + label);
@@ -151,6 +152,7 @@ async function tests(exe, fixtures) {
     const init = await client.request('initialize', 1, { protocolVersion: 1 });
     assert.equal(init.result.protocolVersion, 1);
     assert.equal(init.result.capabilities.executionEnabled, false);
+    assert.equal(init.result.capabilities.scriptsEnabled, false);
     const caps = await client.request('capabilities', 2);
     assert.equal(caps.result.maxRequestBytes, FRAME_LIMIT);
     assert.deepEqual(caps.result.outputFormats, ['full', 'compact']);
@@ -158,6 +160,8 @@ async function tests(exe, fixtures) {
     const grouped = (await client.request('capabilities', 10, { compact: true })).result;
     assert.deepEqual(grouped.runtime.registry.commandsByBackend.ripgrep, windows ? ['ripgrep'] : ['ripgrep', 'rg']);
     assert.equal(grouped.executionEnabled, false);
+    assert.equal(grouped.scriptsEnabled, false);
+    if (!windows) assert.deepEqual(grouped.runtime.registry.dialects, ['argv']);
     assert.equal((await client.request('capabilities', 11, { compact: 'true' })).error.code, -32602);
     assert.ok(JSON.stringify(grouped).length < JSON.stringify(caps.result).length / 3);
     const disabled = await client.request('execute', 3, { argv: ['echo', 'blocked'] });
@@ -171,6 +175,14 @@ async function tests(exe, fixtures) {
   });
 
   await scenario('stdio compact output and byte budgets', 'stdio', true, async (client, root) => {
+    const caps = (await client.request('capabilities', 'caps')).result;
+    assert.equal(caps.scriptsEnabled, windows);
+    if (!windows) {
+      assert.deepEqual(caps.runtime.registry.dialects, ['argv']);
+      const blocked = await client.request('execute', 'script', { script: 'mkdir unexpected' });
+      assert.equal(blocked.error.code, -32003);
+      await assert.rejects(fs.access(path.join(root, 'unexpected')), { code: 'ENOENT' });
+    }
     const args = { argv: ['echo', '汉字'.repeat(1024)] };
     const full = (await client.request('execute', 1, args)).result;
     const compact = (await client.request('execute', 2, { ...args, outputFormat: 'compact' })).result;
@@ -235,7 +247,15 @@ async function tests(exe, fixtures) {
     assert.deepEqual(list.result.tools.map(tool => tool.name), ['runanvil_capabilities', 'runanvil_run']);
     const schema = list.result.tools[1].inputSchema;
     assert.equal('script' in schema.properties, windows);
-    if (!windows) assert.deepEqual(schema.required, ['argv']);
+    if (!windows) {
+      assert.deepEqual(schema.required, ['argv']);
+      const blocked = receipt(await client.request('tools/call', 'blocked', {
+        name: 'runanvil_run',
+        arguments: { script: 'mkdir unexpected' },
+      }), true);
+      assert.equal(blocked.code, 'SCRIPTS_DISABLED');
+      await assert.rejects(fs.access(path.join(root, 'unexpected')), { code: 'ENOENT' });
+    }
     const result = receipt(await client.request('tools/call', 2, {
       name: 'runanvil_run',
       arguments: { argv: ['echo', '中文输出'] },
@@ -256,21 +276,48 @@ async function tests(exe, fixtures) {
     assert.equal(binary.stdout, undefined);
   });
 
-  const blocking = (suffix = '') => windows
-    ? { script: 'mkdir started' + suffix + '; sleep 30; mkdir late' + suffix }
-    : { argv: ['sleep', '30'] };
-  const waitStarted = async (client, root, suffix = '') => {
-    if (windows) {
-      await waitDirectory(root, 'started' + suffix);
-    } else {
-      // A ping on the same connection confirms registration before cancellation.
-      assert.ok((await client.request('ping', 'barrier' + suffix)).result);
-    }
-  };
+  if (!windows) {
+    await scenario('stdio trusted shell', 'stdio', true, async client => {
+      const init = await client.request('initialize', 1, { protocolVersion: 1 });
+      assert.equal(init.result.capabilities.scriptsEnabled, true);
+      const caps = (await client.request('capabilities', 2, { compact: true })).result;
+      assert.equal(caps.scriptsEnabled, true);
+      assert.deepEqual(caps.runtime.registry.dialects, ['argv', 'posix']);
+      const command = { script: 'printf "ok"; printf "details" >&2; exit 19' };
+      const result = (await client.request('execute', 3, { ...command, outputFormat: 'compact' })).result;
+      assert.equal(result.stdout, 'ok');
+      assert.equal(result.stderr, 'details');
+      assert.equal(result.exitCodeScope, 'shell');
+      assert.equal(result.exitCode, 19);
+      assert.equal(result.backend, 'sh');
+      assert.equal((await client.request('execute', 4, { ...command, argv: ['true'] })).error.code, -32602);
+      const partial = (await client.request('execute', 5, { script: 'printf "ready"; sleep 30', timeoutMs: 1000 })).result;
+      assert.equal(partial.termination, 'timedOut');
+      assert.equal(partial.captureComplete, false);
+      assert.equal(partial.stdoutText, 'ready');
+    }, { scripts: true });
+
+    await scenario('MCP trusted shell', 'mcp', true, async client => {
+      await initializeMcp(client, '2025-11-25');
+      const tool = (await client.request('tools/list', 1)).result.tools[1];
+      assert.equal(tool.inputSchema.properties.script.type, 'string');
+      assert.deepEqual(tool.inputSchema.oneOf, [{ required: ['argv'] }, { required: ['script'] }]);
+      const caps = receipt(await client.request('tools/call', 2, { name: 'runanvil_capabilities' }));
+      assert.equal(caps.scriptsEnabled, true);
+      const result = receipt(await client.request('tools/call', 3, {
+        name: 'runanvil_run',
+        arguments: { script: "printf 'match\\nother\\n' | rg --no-config -n match" },
+      }));
+      assert.equal(result.backend, 'sh');
+      assert.equal(result.stdout, '1:match\n');
+    }, { scripts: true });
+  }
+
+  const blocking = (suffix = '') => ({ script: 'mkdir started' + suffix + '; sleep 30; mkdir late' + suffix });
 
   await scenario('stdio cancellation and active ID rejection', 'stdio', true, async (client, root) => {
     await client.send('execute', 'job', blocking());
-    await waitStarted(client, root);
+    await waitDirectory(root, 'started');
     await client.send('ping', 'job');
     const duplicate = await client.read();
     assert.equal(duplicate.id, null);
@@ -283,8 +330,9 @@ async function tests(exe, fixtures) {
     }
     assert.equal(responses.get('stop').cancelled, true);
     assert.equal(responses.get('job').termination, 'cancelled');
+    assert.equal(responses.get('job').backend, windows ? 'fastsh' : 'sh');
     await assert.rejects(fs.access(path.join(root, 'late')), { code: 'ENOENT' });
-  });
+  }, { scripts: true });
 
   await scenario('MCP cancellation with no late reply', 'mcp', true, async (client, root) => {
     await initializeMcp(client, '2025-11-25');
@@ -292,7 +340,7 @@ async function tests(exe, fixtures) {
       name: 'runanvil_run',
       arguments: blocking(),
     });
-    await waitStarted(client, root);
+    await waitDirectory(root, 'started');
     await client.send('notifications/cancelled', undefined, { requestId: 1 });
 
     // The cancelled ID only becomes available once the worker settles.
@@ -312,7 +360,7 @@ async function tests(exe, fixtures) {
     client.child.stdin.end();
     await client.expectEnd();
     await assert.rejects(fs.access(path.join(root, 'late')), { code: 'ENOENT' });
-  });
+  }, { scripts: true });
 
   await scenario('bounded concurrency and EOF cleanup', 'stdio', true, async (client, root) => {
     const caps = await client.request('capabilities', 'limits');
@@ -321,11 +369,7 @@ async function tests(exe, fixtures) {
     for (let index = 0; index < limit; index++) {
       await client.send('execute', index, blocking('-' + index));
     }
-    if (windows) {
-      await Promise.all(Array.from({ length: limit }, (_, index) => waitStarted(client, root, '-' + index)));
-    } else {
-      await waitStarted(client, root);
-    }
+    await Promise.all(Array.from({ length: limit }, (_, index) => waitDirectory(root, 'started-' + index)));
     const rejected = await client.request('execute', 'over-capacity', { argv: ['true'] });
     assert.equal(rejected.error.code, -32004);
     client.child.stdin.end();
@@ -333,7 +377,7 @@ async function tests(exe, fixtures) {
     for (let index = 0; index < limit; index++) {
       await assert.rejects(fs.access(path.join(root, 'late-' + index)), { code: 'ENOENT' });
     }
-  });
+  }, { scripts: true });
 
   await scenario('server exits when client abandons stdout', 'stdio', false, async client => {
     client.child.stdout.pause();

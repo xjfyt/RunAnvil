@@ -72,11 +72,22 @@ pub struct Runtime {
     components: Components,
     root: Option<PathBuf>,
     default_cwd: PathBuf,
+    #[cfg(unix)]
+    allow_posix_scripts: bool,
 }
 
 impl Runtime {
     pub fn open(components: Option<&Path>, root: Option<&Path>) -> Result<Self, RuntimeError> {
-        Self::open_inner(components, root, None)
+        Self::open_inner(root, || Components::load(components))
+    }
+
+    /// Verify the base package for a single script. Unix callers must still
+    /// opt in to shell execution with with_posix_scripts().
+    pub fn open_for_script(
+        components: Option<&Path>,
+        root: Option<&Path>,
+    ) -> Result<Self, RuntimeError> {
+        Self::open_inner(root, || Components::load_for_script(components))
     }
 
     pub fn open_for_plan(
@@ -91,8 +102,10 @@ impl Runtime {
         let scope = match plan {
             Plan::Native { .. } | Plan::System { .. } => ComponentScope::Native,
             Plan::External { component, .. } => ComponentScope::Only(*component),
+            #[cfg(unix)]
+            Plan::PosixShell(_) => return Self::open_for_script(components, root),
         };
-        Self::open_inner(components, root, Some(scope))
+        Self::open_inner(root, || Components::load_with_scope(components, scope))
     }
 
     pub fn plan_args(argv: Vec<String>) -> Result<Plan, RuntimeError> {
@@ -101,9 +114,8 @@ impl Runtime {
     }
 
     fn open_inner(
-        components: Option<&Path>,
         root: Option<&Path>,
-        scope: Option<ComponentScope>,
+        load: impl FnOnce() -> io::Result<Components>,
     ) -> Result<Self, RuntimeError> {
         let root = root.map(canonical_directory).transpose()?;
         let default_cwd = match &root {
@@ -114,16 +126,30 @@ impl Runtime {
                 canonical_directory(&cwd)?
             }
         };
-        let components = match scope {
-            Some(scope) => Components::load_with_scope(components, scope),
-            None => Components::load(components),
-        }
-        .map_err(|error| RuntimeError::new("component_invalid", error.to_string()))?;
+        let components =
+            load().map_err(|error| RuntimeError::new("component_invalid", error.to_string()))?;
         Ok(Self {
             components,
             root,
             default_cwd,
+            #[cfg(unix)]
+            allow_posix_scripts: false,
         })
+    }
+
+    /// Permit trusted callers to use the system /bin/sh. The working directory
+    /// restriction does not constrain what a shell script may access.
+    #[cfg(unix)]
+    pub fn with_posix_scripts(mut self) -> Self {
+        self.allow_posix_scripts = true;
+        self
+    }
+
+    pub fn scripts_enabled(&self) -> bool {
+        #[cfg(unix)]
+        return self.allow_posix_scripts && backend::posix_shell().is_some();
+        #[cfg(not(unix))]
+        self.components.executable(ComponentId::Fastsh).is_some()
     }
 
     pub fn capabilities(&self) -> Value {
@@ -235,6 +261,8 @@ impl Runtime {
                     .and_then(|()| stdout.flush())
                     .map(|()| output.exit_code.unwrap_or(125) as u32)
             }
+            #[cfg(unix)]
+            Plan::PosixShell(_) => unreachable!("argv cannot select a shell"),
             Plan::System { .. } => {
                 return Err(RuntimeError::new(
                     "unsupported_platform",
@@ -299,6 +327,25 @@ impl Runtime {
                 })?;
                 (path, args, "system", false, None)
             }
+            #[cfg(unix)]
+            Plan::PosixShell(script) => {
+                if !self.allow_posix_scripts {
+                    return Err(RuntimeError::new(
+                        "scripts_disabled",
+                        "System shell execution requires explicit authorization",
+                    ));
+                }
+                if inherit_stdin {
+                    return Err(RuntimeError::new(
+                        "unsupported_stdin",
+                        "Scripts do not accept --stdin",
+                    ));
+                }
+                let path = backend::posix_shell().ok_or_else(|| {
+                    RuntimeError::new("component_unavailable", "/bin/sh is not executable")
+                })?;
+                (path.to_owned(), self.shell_args(script), "sh", true, None)
+            }
             Plan::External { component, args } => {
                 let shell = component == ComponentId::Fastsh;
                 if inherit_stdin && shell {
@@ -321,7 +368,7 @@ impl Runtime {
                 cwd,
                 inherit_stdin,
                 bundle_dir,
-                fastsh_root: shell.then(|| self.root.clone()).flatten(),
+                fastsh_root: (backend == "fastsh").then(|| self.root.clone()).flatten(),
                 timeout: Duration::from_millis(timeout_ms),
                 output_limit,
             },
@@ -334,6 +381,32 @@ impl Runtime {
             if shell { "shell" } else { "process" },
             compact,
         ))
+    }
+
+    #[cfg(unix)]
+    fn shell_args(&self, script: String) -> Vec<std::ffi::OsString> {
+        // Keep the system PATH. Only verified helpers get a shell function.
+        // Pass paths as data (including non-UTF-8 bytes) and consume all of
+        // them before entering the script with $0=runanvil and $#=0.
+        let mut paths = Vec::with_capacity(3);
+        let mut source = String::new();
+        for (command, id) in [
+            ("rg", ComponentId::Ripgrep),
+            ("fd", ComponentId::Fd),
+            ("jq", ComponentId::Jq),
+        ] {
+            if let Some(path) = self.components.executable(id) {
+                source.push_str(&format!(
+                    "__runanvil_{command}=$1; shift; {command}() {{ \"$__runanvil_{command}\" \"$@\"; }}\n"
+                ));
+                paths.push(path.as_os_str().to_owned());
+            }
+        }
+        source.push_str(&script);
+        ["-c".into(), "--".into(), source.into(), "runanvil".into()]
+            .into_iter()
+            .chain(paths)
+            .collect()
     }
 
     fn executable(&self, component: ComponentId) -> Result<&Path, RuntimeError> {
