@@ -49,6 +49,8 @@ runanvil --root . serve stdio --allow-execution
 
 连续任务可复用 [Node.js 常驻客户端](docs/09-常驻客户端.md)，无需安装 npm 包。`executeMany` 可在一个连接内执行最多 64 个独立请求，按输入顺序返回逐条结果。打开时传 `agent: true` 可在握手中取得命令示例。Linux 和 macOS 需要开放系统脚本时，同时指定 `--allow-scripts`，详见[执行权限](docs/02-接口合同.md)。
 
+Windows x64 和 ARM64 宿主如果已经通过独占的 Job 管理本机进程，可以使用 [受管常驻服务](docs/02-接口合同.md#windows-受管常驻服务)。每个连接在同一工作区串行处理 `files`、`outline`、`slice`、`compact` 和 `diff` 的只读子集。宿主逐次授权并接收两路输出。前台停止等待时，关闭输入即可让当前命令继续，宿主可在后台收取余下输出和退出码。
+
 已有 Git 权限的 Node.js 宿主可以使用 [Git 状态摘要](docs/15-Git状态摘要.md)，将完整的 `git status --porcelain=v1 -z` 输出转换为计数和有限条路径。模块不启动 Git。
 
 默认只允许发现。需要执行的本地客户端显式指定根目录和 `--allow-execution`。原生 stdio 每行一个 JSON 对象，按 ID 读取响应，可发送以下请求。
