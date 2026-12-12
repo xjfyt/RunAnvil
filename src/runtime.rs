@@ -89,16 +89,8 @@ impl Runtime {
             check_host(root)?;
         }
         let scope = match plan {
-            Plan::Native { .. } => ComponentScope::Native,
-            Plan::External {
-                component: ComponentId::Coreutils,
-                ..
-            } => ComponentScope::Coreutils,
-            Plan::External {
-                component: ComponentId::Fastsh,
-                ..
-            } if host_supervised => ComponentScope::FastshOnly,
-            Plan::External { .. } => ComponentScope::All,
+            Plan::Native { .. } | Plan::System { .. } => ComponentScope::Native,
+            Plan::External { component, .. } => ComponentScope::Only(*component),
         };
         Self::open_inner(components, root, Some(scope))
     }
@@ -135,12 +127,23 @@ impl Runtime {
     }
 
     pub fn capabilities(&self) -> Value {
+        let components = self.components.capabilities();
+        let mut registry = backend::capabilities();
+        if let Some(commands) = registry["commands"].as_array_mut() {
+            for command in commands {
+                if let Some(id) = command["backend"].as_str()
+                    && id != "system"
+                {
+                    command["available"] = components[id]["configured"].clone();
+                }
+            }
+        }
         json!({
             "schemaVersion": 1,
             "version": env!("CARGO_PKG_VERSION"),
             "platform": { "os": std::env::consts::OS, "arch": std::env::consts::ARCH },
-            "registry": backend::capabilities(),
-            "components": self.components.capabilities(),
+            "registry": registry,
+            "components": components,
             "rootConfigured": self.root.is_some(),
             "osSandbox": false,
             "hostSupervisedExec": process::HOST_SUPERVISED_SUPPORTED,
@@ -160,7 +163,15 @@ impl Runtime {
         request: RunRequest,
         cancel: &AtomicBool,
     ) -> Result<RunResult, RuntimeError> {
-        self.execute_inner(request, cancel, false)
+        self.execute_inner(request, cancel, false, false)
+    }
+
+    pub(crate) fn execute_compact(
+        &self,
+        request: RunRequest,
+        cancel: &AtomicBool,
+    ) -> Result<RunResult, RuntimeError> {
+        self.execute_inner(request, cancel, false, true)
     }
 
     /// Forward local CLI input to a direct Coreutils invocation.
@@ -169,7 +180,7 @@ impl Runtime {
         request: RunRequest,
         cancel: &AtomicBool,
     ) -> Result<RunResult, RuntimeError> {
-        self.execute_inner(request, cancel, true)
+        self.execute_inner(request, cancel, true, false)
     }
 
     /// Stream command output into a Windows host's inherited pipes. The host Job
@@ -190,6 +201,12 @@ impl Runtime {
                     .write_all(&output.stdout)
                     .and_then(|()| stdout.flush())
                     .map(|()| output.exit_code.unwrap_or(125) as u32)
+            }
+            Plan::System { .. } => {
+                return Err(RuntimeError::new(
+                    "unsupported_platform",
+                    "System commands cannot use Windows host supervision",
+                ));
             }
             Plan::External { component, args } => {
                 let program = self.executable(component)?;
@@ -218,6 +235,7 @@ impl Runtime {
         request: RunRequest,
         cancel: &AtomicBool,
         inherit_stdin: bool,
+        compact: bool,
     ) -> Result<RunResult, RuntimeError> {
         let invocation = parse_invocation(request.argv, request.script)?;
         let cwd = self.resolve_cwd(request.cwd.as_deref())?;
@@ -237,47 +255,52 @@ impl Runtime {
         }
         let plan = backend::plan(invocation)
             .map_err(|error| RuntimeError::new(error.code, error.message))?;
-        match plan {
+        let (program, args, backend, shell, bundle_dir) = match plan {
             Plan::Native { command, args } => {
                 let output = native_execute(command, &args, output_limit, cancel);
-                Ok(receipt(output, "native", "process"))
+                return Ok(receipt(output, "native", "process", compact));
+            }
+            Plan::System { name, args } => {
+                let path = backend::system_program(&name).ok_or_else(|| {
+                    RuntimeError::new("component_unavailable", format!("系统未提供 {name}"))
+                })?;
+                (path, args, "system", false, None)
             }
             Plan::External { component, args } => {
-                if inherit_stdin && component != ComponentId::Coreutils {
+                let shell = component == ComponentId::Fastsh;
+                if inherit_stdin && shell {
                     return Err(RuntimeError::new(
                         "unsupported_stdin",
-                        "当前仅直接 Coreutils argv 执行支持 --stdin",
+                        "fastsh 不支持 --stdin",
                     ));
                 }
-                let program = self.executable(component)?;
-                let bundle_dir = self
-                    .components
-                    .bin()
-                    .ok_or_else(|| RuntimeError::new("component_unavailable", "未配置组件目录"))?;
-                let output = process::execute(
-                    ProcessSpec {
-                        program: program.to_owned(),
-                        args,
-                        cwd,
-                        inherit_stdin,
-                        bundle_dir,
-                        fastsh_root: (component == ComponentId::Fastsh)
-                            .then(|| self.root.clone())
-                            .flatten(),
-                        timeout: Duration::from_millis(timeout_ms),
-                        output_limit,
-                    },
-                    cancel,
-                )
-                .map_err(|error| RuntimeError::new("execution_failed", error.to_string()))?;
-                let exit_code_scope = if component == ComponentId::Fastsh {
-                    "shell"
-                } else {
-                    "process"
-                };
-                Ok(receipt(output, component.name(), exit_code_scope))
+                let path = self.executable(component)?.to_owned();
+                let bin = matches!(component, ComponentId::Coreutils | ComponentId::Fastsh)
+                    .then(|| self.components.bin())
+                    .flatten();
+                (path, args, component.name(), shell, bin)
             }
-        }
+        };
+        let output = process::execute(
+            ProcessSpec {
+                program,
+                args,
+                cwd,
+                inherit_stdin,
+                bundle_dir,
+                fastsh_root: shell.then(|| self.root.clone()).flatten(),
+                timeout: Duration::from_millis(timeout_ms),
+                output_limit,
+            },
+            cancel,
+        )
+        .map_err(|error| RuntimeError::new("execution_failed", error.to_string()))?;
+        Ok(receipt(
+            output,
+            backend,
+            if shell { "shell" } else { "process" },
+            compact,
+        ))
     }
 
     fn executable(&self, component: ComponentId) -> Result<&Path, RuntimeError> {
@@ -398,12 +421,20 @@ fn receipt(
     output: ProcessOutput,
     backend: &'static str,
     exit_code_scope: &'static str,
+    compact: bool,
 ) -> RunResult {
+    let encode = |bytes| match String::from_utf8(bytes) {
+        Ok(text) if compact => (String::new(), Some(text)),
+        Ok(text) => (STANDARD.encode(text.as_bytes()), Some(text)),
+        Err(error) => (STANDARD.encode(error.as_bytes()), None),
+    };
+    let (stdout_base64, stdout_text) = encode(output.stdout);
+    let (stderr_base64, stderr_text) = encode(output.stderr);
     RunResult {
-        stdout_base64: STANDARD.encode(&output.stdout),
-        stderr_base64: STANDARD.encode(&output.stderr),
-        stdout_text: String::from_utf8(output.stdout).ok(),
-        stderr_text: String::from_utf8(output.stderr).ok(),
+        stdout_base64,
+        stderr_base64,
+        stdout_text,
+        stderr_text,
         exit_code: output.exit_code,
         exit_code_scope,
         termination: match output.termination {

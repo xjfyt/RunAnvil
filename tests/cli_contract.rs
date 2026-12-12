@@ -144,7 +144,7 @@ fn argv_unregistered_command_does_not_resolve_in_path() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("unknown_command"));
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(windows, target_pointer_width = "64"))]
 #[test]
 fn staged_component_with_unmatched_digest_is_refused_before_discovery() {
     let dir = Fixture::new();
@@ -153,7 +153,7 @@ fn staged_component_with_unmatched_digest_is_refused_before_discovery() {
     fs::write(&program, b"component digest fixture").unwrap();
     let lock = serde_json::json!({
         "schemaVersion": 1,
-        "platform": "windows-x86_64",
+        "platform": format!("windows-{}", std::env::consts::ARCH),
         "coreutils": {"version": "2026.9.3", "sha256": "0".repeat(64)},
         "coreutilsAliases": [],
     });

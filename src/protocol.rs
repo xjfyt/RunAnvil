@@ -3,18 +3,20 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, BufReader, BufWriter, Write},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT: usize = 4;
 const MAX_PENDING_RESPONSES: usize = 16;
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const MCP_VERSION: &str = "2025-11-25";
 const MCP_PREVIOUS_VERSION: &str = "2025-06-18";
 const EXECUTION_DISABLED: &str =
@@ -24,6 +26,12 @@ const EXECUTION_DISABLED: &str =
 pub enum Protocol {
     JsonRpc,
     Mcp,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Full,
+    Compact,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -54,6 +62,7 @@ struct Job {
 struct Jobs {
     active: HashMap<RequestId, Job>,
     closed: bool,
+    shutdown: Option<mpsc::Sender<()>>,
 }
 
 impl Jobs {
@@ -68,6 +77,9 @@ impl Jobs {
 
     fn close(&mut self) {
         self.closed = true;
+        if let Some(signal) = self.shutdown.take() {
+            let _ = signal.send(());
+        }
         for job in self.active.values() {
             job.cancel.store(true, Ordering::Release);
         }
@@ -94,6 +106,11 @@ impl Connection {
         json!({
             "runtime": self.runtime.capabilities(),
             "executionEnabled": self.allow_execution,
+            "outputFormats": if self.protocol == Protocol::JsonRpc {
+                &["full", "compact"][..]
+            } else {
+                &["compact"][..]
+            },
             "maxConcurrentRequests": MAX_CONCURRENT,
             "maxRequestBytes": MAX_REQUEST_BYTES
         })
@@ -103,6 +120,7 @@ impl Connection {
         &self,
         id: RequestId,
         request: RunRequest,
+        format: OutputFormat,
         workers: &mut Vec<JoinHandle<()>>,
     ) -> io::Result<()> {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -140,10 +158,22 @@ impl Connection {
         let spawned = thread::Builder::new()
             .name("runanvil-execute".into())
             .spawn(move || {
-                let result = runtime.execute(request, &cancel);
+                let result = match format {
+                    OutputFormat::Full => runtime.execute(request, &cancel),
+                    OutputFormat::Compact => runtime.execute_compact(request, &cancel),
+                };
                 let message = match (protocol, result) {
+                    (Protocol::JsonRpc, Ok(result)) if format == OutputFormat::Compact => {
+                        response(&job_id, compact_result(result))
+                    }
                     (Protocol::JsonRpc, Ok(result)) => response(&job_id, json!(result)),
-                    (Protocol::Mcp, Ok(result)) => response(&job_id, tool_execution(&result)),
+                    (Protocol::Mcp, Ok(result)) => {
+                        let is_error = result.termination != "exited";
+                        response(
+                            &job_id,
+                            tool_text(compact_result(result).to_string(), is_error),
+                        )
+                    }
                     (Protocol::JsonRpc, Err(failure)) => error(
                         Some(&job_id),
                         -32010,
@@ -181,7 +211,10 @@ impl Connection {
 }
 
 fn response(id: &RequestId, result: Value) -> Value {
-    json!({"jsonrpc":"2.0", "id": id, "result": result})
+    // Move the payload instead of cloning potentially two MiB of captured data.
+    let mut message = json!({"jsonrpc":"2.0", "id": id});
+    message["result"] = result;
+    message
 }
 
 fn error(id: Option<&RequestId>, code: i32, message: &str, data: Option<Value>) -> Value {
@@ -200,7 +233,7 @@ fn tool_error(code: &str, message: &str) -> Value {
     tool_text(json!({"code":code, "message":message}).to_string(), true)
 }
 
-fn tool_execution(result: &RunResult) -> Value {
+fn compact_result(result: RunResult) -> Value {
     let mut visible = json!({
         "exitCode": result.exit_code,
         "exitCodeScope": result.exit_code_scope,
@@ -210,16 +243,26 @@ fn tool_execution(result: &RunResult) -> Value {
         "stderrTruncated": result.stderr_truncated,
         "captureComplete": result.capture_complete
     });
-    for (stream, text, base64) in [
-        ("stdout", &result.stdout_text, &result.stdout_base64),
-        ("stderr", &result.stderr_text, &result.stderr_base64),
+    for (stream, fallback, text, base64) in [
+        (
+            "stdout",
+            "stdoutBase64",
+            result.stdout_text,
+            result.stdout_base64,
+        ),
+        (
+            "stderr",
+            "stderrBase64",
+            result.stderr_text,
+            result.stderr_base64,
+        ),
     ] {
         match text {
-            Some(text) => visible[stream] = json!(text),
-            None => visible[format!("{stream}Base64")] = json!(base64),
+            Some(text) => visible[stream] = Value::String(text),
+            None => visible[fallback] = Value::String(base64),
         }
     }
-    tool_text(visible.to_string(), result.termination != "exited")
+    visible
 }
 
 fn tool_list(allow_execution: bool) -> Value {
@@ -230,9 +273,9 @@ fn tool_list(allow_execution: bool) -> Value {
         "annotations":{"readOnlyHint":true,"openWorldHint":false}
     })];
     if allow_execution {
-        tools.push(json!({
+        let mut run = json!({
             "name":"runanvil_run",
-            "description":"Run one command via argv or one POSIX subset script. It executes with local user permissions.",
+            "description":"Run a registered command with local user permissions. Choose exactly one of argv or script. maxOutputBytes limits each stream.",
             "inputSchema":{
                 "type":"object",
                 "additionalProperties":false,
@@ -245,7 +288,20 @@ fn tool_list(allow_execution: bool) -> Value {
                 },
                 "oneOf":[{"required":["argv"]},{"required":["script"]}]
             }
-        }));
+        });
+        if cfg!(unix) {
+            run["description"] = json!(
+                "Run a registered command with literal argv under local user permissions. maxOutputBytes limits each stream."
+            );
+            let schema = &mut run["inputSchema"];
+            schema.as_object_mut().unwrap().remove("oneOf");
+            schema["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("script");
+            schema["required"] = json!(["argv"]);
+        }
+        tools.push(run);
     }
     json!({"tools":tools})
 }
@@ -317,7 +373,7 @@ fn handle_notification(
 fn execute_request(
     connection: &Connection,
     id: RequestId,
-    arguments: Value,
+    mut arguments: Value,
     workers: &mut Vec<JoinHandle<()>>,
 ) -> io::Result<()> {
     if !connection.allow_execution {
@@ -331,10 +387,30 @@ fn execute_request(
             )),
         };
     }
+    let format = if connection.protocol == Protocol::Mcp {
+        OutputFormat::Compact
+    } else {
+        match arguments
+            .as_object_mut()
+            .and_then(|args| args.remove("outputFormat"))
+        {
+            None => OutputFormat::Full,
+            Some(Value::String(value)) if value == "full" => OutputFormat::Full,
+            Some(Value::String(value)) if value == "compact" => OutputFormat::Compact,
+            _ => {
+                return connection.send(error(
+                    Some(&id),
+                    -32602,
+                    "expected outputFormat full or compact",
+                    None,
+                ));
+            }
+        }
+    };
     let parsed = serde_json::from_value::<RunRequest>(arguments);
     match parsed {
         Ok(request) if request.argv.is_some() != request.script.is_some() => {
-            connection.start(id, request, workers)
+            connection.start(id, request, format, workers)
         }
         _ => connection.send(error(
             Some(&id),
@@ -347,10 +423,14 @@ fn execute_request(
 
 fn handle_request(
     connection: &Connection,
-    request: Value,
+    mut request: Value,
     handshake: &mut Handshake,
     workers: &mut Vec<JoinHandle<()>>,
 ) -> io::Result<()> {
+    let mut params = request
+        .get_mut("params")
+        .map(Value::take)
+        .unwrap_or_else(|| json!({}));
     let id = request.get("id").and_then(RequestId::parse);
     let method = request.get("method").and_then(Value::as_str);
     if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
@@ -360,7 +440,6 @@ fn handle_request(
         return connection.send(error(None, -32600, "invalid request", None));
     }
     let method = method.unwrap();
-    let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
     let Some(id) = id else {
         if params.is_object() {
             handle_notification(connection, method, &params, handshake);
@@ -426,8 +505,8 @@ fn handle_request(
         }
         (Protocol::Mcp, "tools/call") => {
             let arguments = params
-                .get("arguments")
-                .cloned()
+                .get_mut("arguments")
+                .map(Value::take)
                 .unwrap_or_else(|| json!({}));
             match params.get("name").and_then(Value::as_str) {
                 Some("runanvil_capabilities")
@@ -514,18 +593,25 @@ fn read_requests(
 }
 
 fn serve_with(
-    mut input: impl BufRead,
-    mut output: impl Write + Send + 'static,
+    mut input: impl BufRead + Send + 'static,
+    output: impl Write + Send + 'static,
     runtime: Arc<Runtime>,
     protocol: Protocol,
     allow_execution: bool,
 ) -> io::Result<()> {
     let (sender, receiver) = mpsc::sync_channel::<Value>(MAX_PENDING_RESPONSES);
-    let jobs = Arc::new(Mutex::new(Jobs::default()));
+    let (shutdown, closing) = mpsc::channel();
+    let (finished, events) = mpsc::channel();
+    let writer_finished = finished.clone();
+    let jobs = Arc::new(Mutex::new(Jobs {
+        shutdown: Some(shutdown),
+        ..Jobs::default()
+    }));
     let writer_jobs = Arc::clone(&jobs);
-    let writer = thread::Builder::new()
+    thread::Builder::new()
         .name("runanvil-stdout".into())
-        .spawn(move || -> io::Result<()> {
+        .spawn(move || {
+            let mut output = BufWriter::new(output);
             let result = (|| {
                 for response in receiver {
                     serde_json::to_writer(&mut output, &response)?;
@@ -537,7 +623,7 @@ fn serve_with(
             if result.is_err() {
                 writer_jobs.lock().unwrap().close();
             }
-            result
+            let _ = writer_finished.send(result);
         })?;
     let connection = Connection {
         runtime,
@@ -546,24 +632,43 @@ fn serve_with(
         jobs,
         output: sender,
     };
-    let mut workers = Vec::new();
-    let read = read_requests(&mut input, &connection, &mut workers);
-    connection.jobs.lock().unwrap().close();
-    drop(connection);
-    for worker in workers {
-        worker
-            .join()
-            .map_err(|_| io::Error::other("execution worker panicked"))?;
-    }
-    let write = writer
-        .join()
-        .map_err(|_| io::Error::other("stdout writer panicked"))?;
-    read.and(write)
+    thread::Builder::new()
+        .name("runanvil-stdin".into())
+        .spawn(move || {
+            let mut workers = Vec::new();
+            let mut read = read_requests(&mut input, &connection, &mut workers);
+            connection.jobs.lock().unwrap().close();
+            drop(connection);
+            for worker in workers {
+                if worker.join().is_err() {
+                    read = Err(io::Error::other("execution worker panicked"));
+                }
+            }
+            let _ = finished.send(read);
+        })?;
+    // A worker can fill the response queue while both I/O threads block in
+    // the OS. Start the shared deadline on close, before waiting for either.
+    closing
+        .recv()
+        .map_err(|_| io::Error::other("stdio worker panicked"))?;
+    let deadline = Instant::now() + SHUTDOWN_GRACE;
+    let wait = || {
+        events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => {
+                    io::Error::new(io::ErrorKind::TimedOut, "stdio shutdown timed out")
+                }
+                mpsc::RecvTimeoutError::Disconnected => io::Error::other("stdio worker panicked"),
+            })
+    };
+    let first = wait()?;
+    first.and(wait()?)
 }
 
 pub fn serve(runtime: Arc<Runtime>, protocol: Protocol, allow_execution: bool) -> io::Result<()> {
     serve_with(
-        io::stdin().lock(),
+        BufReader::new(io::stdin()),
         io::stdout(),
         runtime,
         protocol,
@@ -574,7 +679,7 @@ pub fn serve(runtime: Arc<Runtime>, protocol: Protocol, allow_execution: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufReader, Cursor};
+    use std::io::Cursor;
 
     #[derive(Clone, Default)]
     struct CapturedOutput(Arc<Mutex<Vec<u8>>>);
@@ -632,6 +737,29 @@ mod tests {
         assert_eq!(tools["tools"].as_array().unwrap().len(), 1);
         assert_eq!(tools["tools"][0]["name"], "runanvil_capabilities");
         assert_eq!(tool_list(true)["tools"][1]["name"], "runanvil_run");
+    }
+
+    #[test]
+    fn compact_output_selects_encoding_for_each_stream_independently() {
+        let result = compact_result(RunResult {
+            stdout_base64: String::new(),
+            stderr_base64: "/w==".into(),
+            stdout_text: Some("ok".into()),
+            stderr_text: None,
+            exit_code: Some(1),
+            exit_code_scope: "process",
+            backend: "native",
+            termination: "exited",
+            stdout_truncated: false,
+            stderr_truncated: true,
+            capture_complete: true,
+        });
+        assert_eq!(result["stdout"], "ok");
+        assert!(result.get("stdoutBase64").is_none());
+        assert!(result.get("stderr").is_none());
+        assert_eq!(result["stderrBase64"], "/w==");
+        assert_eq!(result["stderrTruncated"], true);
+        assert_eq!(result["exitCode"], 1);
     }
 
     #[test]

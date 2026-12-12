@@ -28,7 +28,7 @@ enum Command {
     Exec {
         #[command(flatten)]
         flags: RunFlags,
-        /// Forward caller stdin to the direct Coreutils process.
+        /// Forward caller stdin to a direct command (except fastsh).
         #[arg(long)]
         stdin: bool,
         /// Give output, timing and cancellation to an existing Windows host Job.

@@ -1,4 +1,4 @@
-#![cfg(all(windows, target_arch = "x86_64"))]
+#![cfg(all(windows, target_pointer_width = "64"))]
 
 use std::{path::PathBuf, process::Command, sync::atomic::AtomicBool, time::Duration};
 
@@ -56,7 +56,7 @@ fn cli_streams_native_output_under_an_existing_job() {
             ]
             .map(Into::into)
             .to_vec(),
-            bundle_dir: cwd.clone(),
+            bundle_dir: Some(cwd.clone()),
             cwd,
             fastsh_root: None,
             inherit_stdin: false,

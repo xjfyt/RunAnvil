@@ -8,6 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const FRAME_LIMIT = 64 * 1024;
 const WAIT_MS = 12_000;
+const windows = process.platform === 'win32';
 
 async function bounded(promise, label) {
   const controller = new AbortController();
@@ -126,6 +127,7 @@ function receipt(response, expectError = false) {
 }
 
 async function tests(exe, fixtures) {
+  let passed = 0;
   async function scenario(label, protocol, enabled, body) {
     const root = path.join(fixtures, label);
     await fs.mkdir(root);
@@ -133,6 +135,7 @@ async function tests(exe, fixtures) {
     try {
       await body(client, root);
       console.log('PASS ' + label);
+      passed++;
     } finally {
       await client.cleanup();
     }
@@ -150,7 +153,8 @@ async function tests(exe, fixtures) {
     assert.equal(init.result.capabilities.executionEnabled, false);
     const caps = await client.request('capabilities', 2);
     assert.equal(caps.result.maxRequestBytes, FRAME_LIMIT);
-    assert.equal(caps.result.runtime.components.fastsh.configured, true);
+    assert.deepEqual(caps.result.outputFormats, ['full', 'compact']);
+    if (windows) assert.equal(caps.result.runtime.components.fastsh.configured, true);
     const disabled = await client.request('execute', 3, { argv: ['echo', 'blocked'] });
     assert.equal(disabled.error.code, -32003);
 
@@ -159,6 +163,46 @@ async function tests(exe, fixtures) {
     client.child.stdin.end();
     assert.equal((await client.read()).error.code, -32700);
     await client.expectEnd();
+  });
+
+  await scenario('stdio compact output and byte budgets', 'stdio', true, async (client, root) => {
+    const args = { argv: ['echo', '汉字'.repeat(1024)] };
+    const full = (await client.request('execute', 1, args)).result;
+    const compact = (await client.request('execute', 2, { ...args, outputFormat: 'compact' })).result;
+    assert.equal(full.stdoutText, args.argv[1] + '\n');
+    assert.equal(full.stdoutBase64, Buffer.from(full.stdoutText).toString('base64'));
+    assert.equal(compact.stdout, full.stdoutText);
+    assert.equal(compact.stdoutText, undefined);
+    assert.equal(compact.stdoutBase64, undefined);
+    assert.equal(compact.stderr, '');
+    assert.equal(compact.exitCode, 0);
+    const wire = result => Buffer.byteLength(JSON.stringify(result));
+    assert.ok(wire(compact) < wire(full) / 2);
+    console.log('receipt bytes full=' + wire(full) + ' compact=' + wire(compact));
+
+    const request = (id, options) => client.request('execute', id, { ...args, outputFormat: 'compact', ...options });
+    const partial = (await request(3, { maxOutputBytes: 1 })).result;
+    assert.equal(partial.stdout, undefined);
+    assert.equal(partial.stdoutBase64, Buffer.from(args.argv[1]).subarray(0, 1).toString('base64'));
+    assert.equal(partial.stdoutTruncated, true);
+    assert.equal(partial.captureComplete, true);
+    const silent = (await request(4, { maxOutputBytes: 0 })).result;
+    assert.equal(silent.stdout, '');
+    assert.equal(silent.stdoutTruncated, true);
+    assert.equal(silent.stderrTruncated, false);
+    assert.equal((await request(5, { outputFormat: 'typo' })).error.code, -32602);
+    assert.deepEqual((await request(6, { outputFormat: 'full' })).result, full);
+
+    const bytes = Buffer.from([0xff, 0x00, 0x0a]);
+    await fs.writeFile(path.join(root, 'binary.dat'), bytes);
+    const binary = (await request(7, { argv: ['cat', 'binary.dat'] })).result;
+    assert.equal(binary.stdoutBase64, bytes.toString('base64'));
+    assert.equal(binary.stdout, undefined);
+    assert.equal(binary.captureComplete, true);
+    const timeout = (await request(8, { argv: ['sleep', '30'], timeoutMs: 100 })).result;
+    assert.equal(timeout.termination, 'timedOut');
+    assert.equal(timeout.captureComplete, false);
+    assert.equal((await request(9, { argv: ['false'] })).result.exitCode, 1);
   });
 
   await scenario('MCP discovery default', 'mcp', false, async client => {
@@ -178,6 +222,9 @@ async function tests(exe, fixtures) {
     await initializeMcp(client, '2025-06-18');
     const list = await client.request('tools/list', 1);
     assert.deepEqual(list.result.tools.map(tool => tool.name), ['runanvil_capabilities', 'runanvil_run']);
+    const schema = list.result.tools[1].inputSchema;
+    assert.equal('script' in schema.properties, windows);
+    if (!windows) assert.deepEqual(schema.required, ['argv']);
     const result = receipt(await client.request('tools/call', 2, {
       name: 'runanvil_run',
       arguments: { argv: ['echo', '中文输出'] },
@@ -193,16 +240,26 @@ async function tests(exe, fixtures) {
       arguments: { argv: ['cat', 'bytes.bin'] },
     }));
     assert.equal(binary.exitCodeScope, 'process');
-    assert.equal(binary.backend, 'coreutils');
+    assert.equal(binary.backend, windows ? 'coreutils' : 'system');
     assert.equal(binary.stdoutBase64, bytes.toString('base64'));
     assert.equal(binary.stdout, undefined);
   });
 
-  const blockingScript = 'mkdir started; sleep 30; mkdir late';
+  const blocking = (suffix = '') => windows
+    ? { script: 'mkdir started' + suffix + '; sleep 30; mkdir late' + suffix }
+    : { argv: ['sleep', '30'] };
+  const waitStarted = async (client, root, suffix = '') => {
+    if (windows) {
+      await waitDirectory(root, 'started' + suffix);
+    } else {
+      // A ping on the same connection confirms registration before cancellation.
+      assert.ok((await client.request('ping', 'barrier' + suffix)).result);
+    }
+  };
 
   await scenario('stdio cancellation and active ID rejection', 'stdio', true, async (client, root) => {
-    await client.send('execute', 'job', { script: blockingScript });
-    await waitDirectory(root, 'started');
+    await client.send('execute', 'job', blocking());
+    await waitStarted(client, root);
     await client.send('ping', 'job');
     const duplicate = await client.read();
     assert.equal(duplicate.id, null);
@@ -222,9 +279,9 @@ async function tests(exe, fixtures) {
     await initializeMcp(client, '2025-11-25');
     await client.send('tools/call', 1, {
       name: 'runanvil_run',
-      arguments: { script: blockingScript },
+      arguments: blocking(),
     });
-    await waitDirectory(root, 'started');
+    await waitStarted(client, root);
     await client.send('notifications/cancelled', undefined, { requestId: 1 });
 
     // The cancelled ID only becomes available once the worker settles.
@@ -251,11 +308,13 @@ async function tests(exe, fixtures) {
     const limit = caps.result.maxConcurrentRequests;
     assert.equal(limit, 4);
     for (let index = 0; index < limit; index++) {
-      await client.send('execute', index, {
-        script: 'mkdir started-' + index + '; sleep 30; mkdir late-' + index,
-      });
+      await client.send('execute', index, blocking('-' + index));
     }
-    await Promise.all(Array.from({ length: limit }, (_, index) => waitDirectory(root, 'started-' + index)));
+    if (windows) {
+      await Promise.all(Array.from({ length: limit }, (_, index) => waitStarted(client, root, '-' + index)));
+    } else {
+      await waitStarted(client, root);
+    }
     const rejected = await client.request('execute', 'over-capacity', { argv: ['true'] });
     assert.equal(rejected.error.code, -32004);
     client.child.stdin.end();
@@ -264,6 +323,21 @@ async function tests(exe, fixtures) {
       await assert.rejects(fs.access(path.join(root, 'late-' + index)), { code: 'ENOENT' });
     }
   });
+
+  await scenario('server exits when client abandons stdout', 'stdio', false, async client => {
+    client.child.stdout.pause();
+    const exited = new Promise(resolve => client.child.once('exit', code => resolve(code)));
+    // Fill the bounded response queue and OS pipe, then abandon the read end.
+    const frames = Array.from({ length: 512 }, (_, id) =>
+      JSON.stringify({ jsonrpc: '2.0', id, method: 'capabilities' }) + '\n');
+    client.child.stdin.end(frames.join(''));
+    try {
+      assert.equal(await bounded(exited, 'unread stdout shutdown'), 125);
+    } finally {
+      client.child.stdout.resume();
+    }
+  });
+  return passed;
 }
 
 async function main() {
@@ -273,8 +347,8 @@ async function main() {
   const tempRoot = await fs.realpath(os.tmpdir());
   const fixtures = await fs.mkdtemp(path.join(tempRoot, 'runanvil-protocol-'));
   try {
-    await tests(exe, fixtures);
-    console.log('PASS=6 FAIL=0');
+    const passed = await tests(exe, fixtures);
+    console.log('PASS=' + passed + ' FAIL=0');
   } finally {
     const resolved = await fs.realpath(fixtures);
     assert.equal(path.dirname(resolved), tempRoot);

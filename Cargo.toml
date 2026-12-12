@@ -1,6 +1,6 @@
 [package]
 name = "runanvil"
-version = "0.2.0"
+version = "0.3.0-beta.1"
 edition = "2024"
 rust-version = "1.98"
 description = "A standalone command runtime for humans and agents"
@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 base64 = "0.22"
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 same-file = "1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -30,5 +30,6 @@ windows-sys = { version = "0.61", features = [
 libc = "0.2"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 strip = true

@@ -20,7 +20,8 @@ pub struct ProcessSpec {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
-    pub bundle_dir: PathBuf,
+    /// Verified command aliases for Windows subprocesses. None leaves PATH empty.
+    pub bundle_dir: Option<PathBuf>,
     pub fastsh_root: Option<PathBuf>,
     pub inherit_stdin: bool,
     pub timeout: Duration,
@@ -79,7 +80,7 @@ impl Capture {
 
 /// Run one fully resolved executable. The output limit applies independently to each stream.
 pub fn execute(spec: ProcessSpec, cancel: &AtomicBool) -> io::Result<ProcessOutput> {
-    validate_launch_paths(&spec.program, &spec.cwd, &spec.bundle_dir)?;
+    validate_launch_paths(&spec.program, &spec.cwd, spec.bundle_dir.as_deref())?;
     let deadline = Instant::now()
         .checked_add(spec.timeout)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "process deadline overflow"))?;
@@ -153,15 +154,15 @@ pub fn execute(spec: ProcessSpec, cancel: &AtomicBool) -> io::Result<ProcessOutp
     })
 }
 
-pub(crate) const HOST_SUPERVISED_SUPPORTED: bool = cfg!(all(windows, target_arch = "x86_64"));
+pub(crate) const HOST_SUPERVISED_SUPPORTED: bool = cfg!(all(windows, target_pointer_width = "64"));
 
 pub(crate) fn require_host_supervision() -> io::Result<()> {
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(windows, target_pointer_width = "64"))]
     return platform::require_host_job();
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    #[cfg(not(all(windows, target_pointer_width = "64")))]
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "host-supervised execution requires Windows x64",
+        "host-supervised execution requires 64-bit Windows",
     ))
 }
 
@@ -172,21 +173,21 @@ pub(crate) fn execute_host_supervised(
     bundle_dir: Option<&Path>,
     fastsh_root: Option<&Path>,
 ) -> io::Result<u32> {
-    validate_launch_paths(program, cwd, bundle_dir.unwrap_or(cwd))?;
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    validate_launch_paths(program, cwd, bundle_dir)?;
+    #[cfg(all(windows, target_pointer_width = "64"))]
     return platform::execute_host_supervised(program, args, cwd, bundle_dir, fastsh_root);
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    #[cfg(not(all(windows, target_pointer_width = "64")))]
     {
         let _ = (args, fastsh_root);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "host-supervised execution requires Windows x64",
+            "host-supervised execution requires 64-bit Windows",
         ))
     }
 }
 
-fn validate_launch_paths(program: &Path, cwd: &Path, bundle_dir: &Path) -> io::Result<()> {
-    if !program.is_absolute() || !cwd.is_absolute() || !bundle_dir.is_absolute() {
+fn validate_launch_paths(program: &Path, cwd: &Path, bundle_dir: Option<&Path>) -> io::Result<()> {
+    if !program.is_absolute() || !cwd.is_absolute() || bundle_dir.is_some_and(Path::is_relative) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "program, working directory and component directory must be absolute",
@@ -199,13 +200,25 @@ fn child_env(
     bundle_dir: Option<&Path>,
     fastsh_root: Option<&Path>,
 ) -> io::Result<Vec<(OsString, OsString)>> {
+    #[cfg(windows)]
     let component_path = std::env::join_paths(bundle_dir)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    #[cfg(unix)]
+    let component_path = {
+        // Do not inherit caller search paths or add a writable component directory.
+        let _ = bundle_dir;
+        OsString::from("/usr/bin:/bin")
+    };
     let temporary = std::env::temp_dir().into_os_string();
     let mut vars = vec![
         ("PATH".into(), component_path),
+        #[cfg(unix)]
+        ("TMPDIR".into(), temporary),
+        #[cfg(windows)]
         ("TEMP".into(), temporary.clone()),
+        #[cfg(windows)]
         ("TMP".into(), temporary),
+        #[cfg(windows)]
         ("FASTSH_NO_METRICS".into(), "1".into()),
     ];
     if let Some(root) = fastsh_root {
@@ -227,7 +240,7 @@ mod tests {
     const ROOT: &str = "process::tests::fixture_root";
     const DESCENDANT: &str = "process::tests::fixture_descendant";
     const INPUT_HOST: &str = "process::tests::fixture_input_host";
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(windows, target_pointer_width = "64"))]
     const HOSTED_BACKEND: &str = "process::tests::fixture_hosted_backend";
     const PIPE_BYTES: &[u8] = &[0x02, 0x00, 0xff, b'\r', b'\n', 0x03];
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(1);
@@ -268,7 +281,7 @@ mod tests {
                 .map(Into::into)
                 .collect(),
             cwd: cwd.to_owned(),
-            bundle_dir: cwd.to_owned(),
+            bundle_dir: Some(cwd.to_owned()),
             fastsh_root: None,
             inherit_stdin,
             timeout,
@@ -320,6 +333,37 @@ mod tests {
         );
         assert!(result.capture_complete);
         assert!(!result.stdout_truncated && !result.stderr_truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_child_has_a_fixed_search_path() {
+        let env = child_env(Some(Path::new("/somewhere/else")), None).unwrap();
+        let path = env.iter().find(|(name, _)| name == "PATH").unwrap();
+        assert_eq!(path.1, "/usr/bin:/bin");
+        assert!(!env.iter().any(|(name, _)| name == "FASTSH_NO_METRICS"));
+    }
+
+    #[test]
+    fn zero_output_budget_drains_both_streams_without_retaining_bytes() {
+        let result = Fixture::new("binary").run(Duration::from_secs(5), 0, &AtomicBool::new(false));
+        assert_eq!(result.exit_code, Some(7));
+        assert!(result.stdout.is_empty() && result.stderr.is_empty());
+        assert!(result.stdout_truncated && result.stderr_truncated && result.capture_complete);
+    }
+
+    #[test]
+    fn optional_bundle_must_be_absolute_when_supplied() {
+        let executable = std::env::current_exe().unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        validate_launch_paths(&executable, &cwd, None).unwrap();
+        assert!(validate_launch_paths(&executable, &cwd, Some(Path::new("relative"))).is_err());
+        #[cfg(windows)]
+        {
+            let vars = child_env(None, None).unwrap();
+            let path = vars.iter().find(|(name, _)| name == "PATH").unwrap();
+            assert!(path.1.is_empty());
+        }
     }
 
     #[test]
@@ -406,7 +450,7 @@ mod tests {
         assert!(!fixture.0.join("should-not-finish").exists());
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(windows, target_pointer_width = "64"))]
     #[test]
     fn host_job_supervises_backend_and_keeps_streams_and_exit_status() {
         let result =
@@ -430,7 +474,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(windows, target_pointer_width = "64"))]
     #[test]
     fn host_deadline_reclaims_supervised_backend() {
         let fixture = Fixture::new("hosted-sleep");
@@ -485,7 +529,7 @@ mod tests {
                 assert!(wait_for_marker(Path::new("descendant-started")));
                 println!("parent finished");
             }
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            #[cfg(all(windows, target_pointer_width = "64"))]
             "hosted" | "hosted-sleep" => {
                 require_host_supervision().unwrap();
                 let argv =
@@ -514,7 +558,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(windows, target_pointer_width = "64"))]
     #[test]
     #[ignore = "process fixture"]
     fn fixture_hosted_backend() {

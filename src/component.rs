@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -11,13 +11,18 @@ const MANIFEST_LIMIT: u64 = 16 * 1024;
 const COMPONENT_LIMIT: u64 = 128 * 1024 * 1024;
 const COREUTILS_VERSION: &str = "2026.9.3";
 const FASTSH_VERSION: &str = "1.4.3";
-const WINDOWS_X64: &str = "windows-x86_64";
+fn platform() -> String {
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ComponentId {
     Coreutils,
     Fastsh,
+    Ripgrep,
+    Fd,
+    Jq,
 }
 
 impl ComponentId {
@@ -25,6 +30,9 @@ impl ComponentId {
         match self {
             Self::Coreutils => "coreutils",
             Self::Fastsh => "fastsh",
+            Self::Ripgrep => "ripgrep",
+            Self::Fd => "fd",
+            Self::Jq => "jq",
         }
     }
 
@@ -32,6 +40,9 @@ impl ComponentId {
         match self {
             Self::Coreutils => COREUTILS_VERSION,
             Self::Fastsh => FASTSH_VERSION,
+            Self::Ripgrep => "16.0.0",
+            Self::Fd => "10.5.2",
+            Self::Jq => "1.8.2",
         }
     }
 
@@ -39,6 +50,15 @@ impl ComponentId {
         match self {
             Self::Coreutils => "coreutils.exe",
             Self::Fastsh => "fastsh.exe",
+            Self::Ripgrep => {
+                if cfg!(windows) {
+                    "rg.exe"
+                } else {
+                    "rg"
+                }
+            }
+            Self::Fd => "fd",
+            Self::Jq => "jq",
         }
     }
 }
@@ -50,6 +70,9 @@ struct Manifest {
     platform: String,
     coreutils: Option<ManifestEntry>,
     fastsh: Option<ManifestEntry>,
+    ripgrep: Option<ManifestEntry>,
+    fd: Option<ManifestEntry>,
+    jq: Option<ManifestEntry>,
     #[serde(default)]
     coreutils_aliases: Vec<String>,
 }
@@ -65,14 +88,12 @@ struct ManifestEntry {
 pub(crate) enum ComponentScope {
     All,
     Native,
-    Coreutils,
-    FastshOnly,
+    Only(ComponentId),
 }
 
 pub(crate) struct Components {
     bin: Option<PathBuf>,
-    coreutils: Option<PathBuf>,
-    fastsh: Option<PathBuf>,
+    files: BTreeMap<ComponentId, PathBuf>,
     aliases: BTreeSet<String>,
 }
 
@@ -87,8 +108,7 @@ impl Components {
     ) -> io::Result<Self> {
         let mut result = Self {
             bin: None,
-            coreutils: None,
-            fastsh: None,
+            files: BTreeMap::new(),
             aliases: BTreeSet::new(),
         };
         if scope == ComponentScope::Native {
@@ -97,9 +117,6 @@ impl Components {
         let Some(directory) = directory else {
             return Ok(result);
         };
-        if !cfg!(all(windows, target_arch = "x86_64")) {
-            return Err(invalid("此构建只支持 Windows x64 的随包组件"));
-        }
         let directory = directory.canonicalize()?;
         let manifest_path = directory.join("manifest.json");
         let file = File::open(&manifest_path)?;
@@ -109,32 +126,47 @@ impl Components {
             return Err(invalid("组件清单超过 16 KiB"));
         }
         let manifest: Manifest = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-        if manifest.schema_version != 1 || manifest.platform != WINDOWS_X64 {
+        if manifest.schema_version != 1 || manifest.platform != platform() {
             return Err(invalid("组件清单版本或平台不受支持"));
         }
 
-        if matches!(scope, ComponentScope::All | ComponentScope::Coreutils) {
-            result.coreutils =
-                validate_component(&directory, ComponentId::Coreutils, manifest.coreutils)?;
+        if (cfg!(unix)
+            && (manifest.coreutils.is_some()
+                || manifest.fastsh.is_some()
+                || !manifest.coreutils_aliases.is_empty()))
+            || (cfg!(windows) && (manifest.fd.is_some() || manifest.jq.is_some()))
+        {
+            return Err(invalid("清单包含不适用于当前系统的组件"));
+        }
+        for (id, entry) in [
+            (ComponentId::Coreutils, manifest.coreutils),
+            (ComponentId::Fastsh, manifest.fastsh),
+            (ComponentId::Ripgrep, manifest.ripgrep),
+            (ComponentId::Fd, manifest.fd),
+            (ComponentId::Jq, manifest.jq),
+        ] {
+            if (scope == ComponentScope::All || scope == ComponentScope::Only(id))
+                && let Some(path) = validate_component(&directory, id, entry)?
+            {
+                result.files.insert(id, path);
+            }
+        }
+        if scope == ComponentScope::All || scope == ComponentScope::Only(ComponentId::Coreutils) {
             let bin = directory.join("bin");
             result.aliases = validate_aliases(
                 &bin,
-                result.coreutils.as_deref(),
+                result.executable(ComponentId::Coreutils),
                 manifest.coreutils_aliases,
             )?;
-            result.bin = Some(bin);
-        }
-        if matches!(scope, ComponentScope::All | ComponentScope::FastshOnly) {
-            result.fastsh = validate_component(&directory, ComponentId::Fastsh, manifest.fastsh)?;
+            if !result.aliases.is_empty() {
+                result.bin = Some(bin);
+            }
         }
         Ok(result)
     }
 
     pub(crate) fn executable(&self, id: ComponentId) -> Option<&Path> {
-        match id {
-            ComponentId::Coreutils => self.coreutils.as_deref(),
-            ComponentId::Fastsh => self.fastsh.as_deref(),
-        }
+        self.files.get(&id).map(PathBuf::as_path)
     }
 
     pub(crate) fn bin(&self) -> Option<PathBuf> {
@@ -142,17 +174,19 @@ impl Components {
     }
 
     pub(crate) fn capabilities(&self) -> Value {
-        json!({
-            "coreutils": {
-                "configured": self.coreutils.is_some(),
-                "testedVersion": COREUTILS_VERSION,
-                "shellAliases": self.aliases,
-            },
-            "fastsh": {
-                "configured": self.fastsh.is_some(),
-                "testedVersion": FASTSH_VERSION,
-            },
-        })
+        let mut value = json!({});
+        for id in [
+            ComponentId::Coreutils,
+            ComponentId::Fastsh,
+            ComponentId::Ripgrep,
+            ComponentId::Fd,
+            ComponentId::Jq,
+        ] {
+            value[id.name()] =
+                json!({"configured": self.files.contains_key(&id), "testedVersion": id.version()});
+        }
+        value["coreutils"]["shellAliases"] = json!(self.aliases);
+        value
     }
 }
 
@@ -238,7 +272,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-#[cfg(all(test, windows, target_arch = "x86_64"))]
+#[cfg(all(test, windows))]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -267,7 +301,7 @@ mod tests {
             fs::write(self.0.join("fastsh.exe"), fastsh).unwrap();
             let manifest = json!({
                 "schemaVersion": 1,
-                "platform": WINDOWS_X64,
+                "platform": platform(),
                 "coreutils": { "version": COREUTILS_VERSION, "sha256": format!("{:x}", Sha256::digest(coreutils)) },
                 "fastsh": { "version": FASTSH_VERSION, "sha256": format!("{:x}", Sha256::digest(fastsh)) },
                 "coreutilsAliases": [],
@@ -301,7 +335,9 @@ mod tests {
         let fixture = Fixture::new();
         fixture.configure();
         fs::write(fixture.0.join("fastsh.exe"), b"unexpected component").unwrap();
-        let components = fixture.open(ComponentScope::Coreutils).unwrap();
+        let components = fixture
+            .open(ComponentScope::Only(ComponentId::Coreutils))
+            .unwrap();
 
         assert!(components.executable(ComponentId::Coreutils).is_some());
         assert!(components.executable(ComponentId::Fastsh).is_none());
@@ -313,13 +349,19 @@ mod tests {
         let fixture = Fixture::new();
         fixture.configure();
         fs::write(fixture.0.join("coreutils.exe"), b"unexpected component").unwrap();
-        let components = fixture.open(ComponentScope::FastshOnly).unwrap();
+        let components = fixture
+            .open(ComponentScope::Only(ComponentId::Fastsh))
+            .unwrap();
 
         assert!(components.executable(ComponentId::Fastsh).is_some());
         assert!(components.executable(ComponentId::Coreutils).is_none());
         assert!(components.bin().is_none());
         assert!(fixture.open(ComponentScope::All).is_err());
         fs::write(fixture.0.join("fastsh.exe"), b"unexpected component").unwrap();
-        assert!(fixture.open(ComponentScope::FastshOnly).is_err());
+        assert!(
+            fixture
+                .open(ComponentScope::Only(ComponentId::Fastsh))
+                .is_err()
+        );
     }
 }

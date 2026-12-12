@@ -18,7 +18,7 @@ impl Child {
             .current_dir(&spec.cwd)
             .env_clear()
             .envs(child_env(
-                Some(&spec.bundle_dir),
+                spec.bundle_dir.as_deref(),
                 spec.fastsh_root.as_deref(),
             )?)
             .process_group(0)

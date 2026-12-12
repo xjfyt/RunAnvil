@@ -39,7 +39,7 @@ use windows_sys::Win32::{
     },
 };
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(target_pointer_width = "64")]
 use windows_sys::Win32::System::{
     Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE},
     JobObjects::IsProcessInJob,
@@ -59,7 +59,8 @@ impl Child {
         let (stdout, out_child) = Pipe::new()?;
         let (stderr, err_child) = Pipe::new()?;
         let stdin = stdin_handle(spec.inherit_stdin)?;
-        let environment = environment_block(Some(&spec.bundle_dir), spec.fastsh_root.as_deref())?;
+        let environment =
+            environment_block(spec.bundle_dir.as_deref(), spec.fastsh_root.as_deref())?;
         let job = create_job()?;
         let (process, primary) = spawn_suspended(
             &spec.program,
@@ -106,7 +107,7 @@ impl Child {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(target_pointer_width = "64")]
 pub(super) fn require_host_job() -> io::Result<()> {
     // SAFETY: GetCurrentProcess returns a pseudo-handle valid in this process.
     let current = unsafe { GetCurrentProcess() };
@@ -116,7 +117,7 @@ pub(super) fn require_host_job() -> io::Result<()> {
     )
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(target_pointer_width = "64")]
 pub(super) fn execute_host_supervised(
     program: &Path,
     args: &[OsString],
@@ -149,7 +150,7 @@ pub(super) fn execute_host_supervised(
     exit_code(&process)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(target_pointer_width = "64")]
 fn in_job(process: HANDLE) -> io::Result<bool> {
     let mut assigned = 0;
     // SAFETY: null selects any job membership; assigned is a valid output pointer.
@@ -159,7 +160,7 @@ fn in_job(process: HANDLE) -> io::Result<bool> {
     Ok(assigned != 0)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(target_pointer_width = "64")]
 fn require_job_membership(assigned: bool, reason: &'static str) -> io::Result<()> {
     if !assigned {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
@@ -520,7 +521,7 @@ fn environment_block(
 mod tests {
     use super::*;
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn host_supervision_rejects_false_job_membership() {
         let failure = require_job_membership(false, "missing host Job").unwrap_err();

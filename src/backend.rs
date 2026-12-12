@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use crate::component::ComponentId;
 
-/// Commands in the MiWork Microsoft Coreutils 2026.9.3 compatibility set.
-/// The executable selector remains the default backend for every command here.
+/// Windows Coreutils selectors. Exclude the installer manager and model `[`
+/// as a separate spelling of `test` requiring its closing bracket.
 pub const COREUTILS_COMMANDS: &[&str] = &[
     "ls",
     "cat",
@@ -64,11 +64,38 @@ pub const COREUTILS_COMMANDS: &[&str] = &[
     "nl",
     "tac",
     "truncate",
+    "b2sum",
+    "base32",
+    "basenc",
+    "cksum",
+    "comm",
+    "csplit",
+    "expr",
+    "factor",
+    "fmt",
+    "fold",
+    "link",
+    "numfmt",
+    "od",
+    "pathchk",
+    "pr",
+    "ptx",
+    "sha1sum",
+    "sha224sum",
+    "sha384sum",
+    "sha512sum",
+    "shuf",
+    "sum",
+    "tsort",
+    "unexpand",
+    "uptime",
 ];
 
 /// Commands offered by the pinned fastsh component in argv mode.
 /// These use the backend's documented command subsets.
-pub const FASTSH_COMMANDS: &[&str] = &["sed", "awk", "jq", "iconv", "rg", "fd", "diff"];
+pub const FASTSH_COMMANDS: &[&str] = &[
+    "sed", "awk", "jq", "iconv", "rg", "fd", "diff", "outline", "slice", "compact",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invocation {
@@ -87,6 +114,10 @@ pub enum Plan {
     Native {
         command: NativeCommand,
         args: Vec<String>,
+    },
+    System {
+        name: String,
+        args: Vec<OsString>,
     },
     External {
         component: ComponentId,
@@ -127,6 +158,12 @@ pub fn plan(invocation: Invocation) -> Result<Plan, PlanError> {
             }
             if script.contains('\0') {
                 return Err(PlanError::invalid("POSIX script contains a NUL character"));
+            }
+            if cfg!(unix) {
+                return Err(PlanError {
+                    code: "component_unavailable",
+                    message: "POSIX subset scripts require the Windows fastsh component".into(),
+                });
             }
             Ok(fastsh_plan(script))
         }
@@ -175,6 +212,31 @@ fn plan_argv(mut argv: Vec<String>) -> Result<Plan, PlanError> {
         });
     }
 
+    let direct = match name.as_ref() {
+        "ripgrep" => Some(ComponentId::Ripgrep),
+        "rg" if cfg!(unix) => Some(ComponentId::Ripgrep),
+        "fd" if cfg!(unix) => Some(ComponentId::Fd),
+        "jq" if cfg!(unix) => Some(ComponentId::Jq),
+        _ => None,
+    };
+    if let Some(component) = direct {
+        return Ok(Plan::External {
+            component,
+            args: argv.into_iter().skip(1).map(OsString::from).collect(),
+        });
+    }
+    if cfg!(unix) {
+        if is_system_name(&name) {
+            return Ok(Plan::System {
+                name: name.into_owned(),
+                args: argv.into_iter().skip(1).map(OsString::from).collect(),
+            });
+        }
+        return Err(PlanError {
+            code: "unknown_command",
+            message: format!("unregistered argv command: {name}"),
+        });
+    }
     if COREUTILS_COMMANDS.contains(&name.as_ref()) || name == "[" {
         let selector = OsString::from(name.as_ref());
         // Microsoft Coreutils chooses DOS sort for ambiguous argv according to
@@ -196,11 +258,18 @@ fn plan_argv(mut argv: Vec<String>) -> Result<Plan, PlanError> {
     if FASTSH_COMMANDS.contains(&name.as_ref()) {
         // fastsh's CLI speaks shell text. Quote each argument to preserve it
         // literally, including embedded quotes and newlines.
-        let mut script = name.into_owned();
+        let capacity = name.len() + args.iter().map(|arg| arg.len() + 3).sum::<usize>();
+        let mut script = String::with_capacity(capacity);
+        script.push_str(&name);
         for arg in args {
-            script.push(' ');
-            script.push('\'');
-            script.push_str(&arg.replace('\'', "'\\''"));
+            script.push_str(" '");
+            let mut rest = arg.as_str();
+            while let Some((head, tail)) = rest.split_once('\'') {
+                script.push_str(head);
+                script.push_str("'\\''");
+                rest = tail;
+            }
+            script.push_str(rest);
             script.push('\'');
         }
         return Ok(fastsh_plan(script));
@@ -237,8 +306,66 @@ fn fastsh_plan(script: String) -> Plan {
     }
 }
 
+/// Only use the system's standard directories. Never inherit the client's PATH.
+const UNIX_EXTRA: &[&str] = &[
+    "awk", "sed", "diff", "iconv", "file", "tar", "gzip", "gunzip", "unzip", "zip", "strings",
+    "hexdump", "cmp", "patch", "shasum", "which", "uname", "whoami", "id",
+];
+
+fn is_system_name(name: &str) -> bool {
+    name == "[" || COREUTILS_COMMANDS.contains(&name) || UNIX_EXTRA.contains(&name)
+}
+
+pub(crate) fn system_program(name: &str) -> Option<std::path::PathBuf> {
+    if !cfg!(unix) || !is_system_name(name) {
+        return None;
+    }
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    ["/usr/bin", "/bin"]
+        .iter()
+        .map(|dir| std::path::Path::new(dir).join(name))
+        .find(|path| {
+            path.metadata().is_ok_and(|meta| {
+                #[cfg(unix)]
+                {
+                    meta.is_file() && meta.permissions().mode() & 0o111 != 0
+                }
+                #[cfg(not(unix))]
+                {
+                    meta.is_file()
+                }
+            })
+        })
+}
+
+fn unix_capabilities() -> Value {
+    let mut commands: Vec<_> = COREUTILS_COMMANDS.iter().chain(UNIX_EXTRA)
+        .map(|&name| {
+            let mut entry = json!({"name":name, "backend":"system","origin":"system","available":system_program(name).is_some()});
+            if matches!(name,"echo"|"true"|"false") {
+                entry["nativeFastPath"] = json!(if name=="echo" { "literal arguments without leading hyphens or backslashes" } else { "no arguments" });
+            }
+            entry
+        }).collect();
+    commands.extend([
+        json!({"name":"ripgrep","backend":"ripgrep","origin":"BurntSushi/ripgrep"}),
+        json!({"name":"rg","backend":"ripgrep","origin":"BurntSushi/ripgrep"}),
+        json!({"name":"fd","backend":"fd","origin":"sharkdp/fd"}),
+        json!({"name":"jq","backend":"jq","origin":"jqlang/jq"}),
+    ]);
+    json!({
+        "commands": commands,
+        "dialects":["argv"],
+        "aliases":[{"name":"[","command":"test","requiresClosingBracket":true,"available":system_program("[").is_some()}],
+    })
+}
+
 /// Describes registry semantics. The runtime adds availability from its verified bundle.
 pub fn capabilities() -> Value {
+    if cfg!(unix) {
+        return unix_capabilities();
+    }
     let commands: Vec<_> = COREUTILS_COMMANDS
         .iter()
         .map(|name| {
@@ -262,6 +389,7 @@ pub fn capabilities() -> Value {
                 "argumentSupport": "pinned fastsh subset",
             })
         }))
+        .chain([json!({"name":"ripgrep","backend":"ripgrep","origin":"BurntSushi/ripgrep"})])
         .collect();
     json!({
         "dialects": ["argv", "posix-subset"],
@@ -296,6 +424,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn overlapping_commands_keep_coreutils_arguments_and_bracket_selector() {
         for (name, flags) in [
             ("find", ["-printf", "%f\\n"]),
@@ -311,6 +440,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn literal_argv_is_quoted_before_passage_to_fastsh() {
         let args = external_arguments(
             plan(argv(&[
@@ -334,6 +464,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn raw_posix_is_passed_unchanged() {
         let script = "  printf '%s' '1' | wc -c\n";
         let args = external_arguments(
@@ -344,6 +475,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn native_fast_path_leaves_flag_and_help_behavior_to_coreutils() {
         let Plan::Native { command, args } = plan(argv(&["echo", "", "中文"])).unwrap() else {
             panic!("literal data should take the native echo path");
@@ -373,8 +505,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn registry_contains_all_supported_commands_without_overlapping_names() {
-        assert_eq!(COREUTILS_COMMANDS.len(), 53);
+        assert_eq!(COREUTILS_COMMANDS.len(), 78);
+        assert_eq!(FASTSH_COMMANDS.len(), 10);
         let catalog = capabilities();
         let commands = catalog["commands"].as_array().unwrap();
         let unique_names: std::collections::HashSet<_> = commands
@@ -383,8 +517,47 @@ mod tests {
             .collect();
         assert_eq!(
             unique_names.len(),
-            COREUTILS_COMMANDS.len() + FASTSH_COMMANDS.len()
+            COREUTILS_COMMANDS.len() + FASTSH_COMMANDS.len() + 1
         );
+        for entry in commands {
+            let name = entry["name"].as_str().unwrap();
+            let Plan::External { component, .. } = plan(argv(&[name, "--help"])).unwrap() else {
+                panic!("expected a registered external command for {name}");
+            };
+            assert_eq!(entry["backend"], component.name(), "{name}");
+        }
+        assert!(!unique_names.contains("coreutils-manager"));
+    }
+
+    #[test]
+    fn ripgrep_keeps_argv_without_shell_translation() {
+        let args = external_arguments(
+            plan(argv(&["ripgrep", "--json", "a'b", "中文 空格"])).unwrap(),
+            ComponentId::Ripgrep,
+        );
+        assert_eq!(args, ["--json", "a'b", "中文 空格"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_registry_resolves_only_known_commands_and_fixed_paths() {
+        let caps = capabilities();
+        for entry in caps["commands"].as_array().unwrap() {
+            let name = entry["name"].as_str().unwrap();
+            match plan(argv(&[name, "a b"])).unwrap() {
+                Plan::System { name: actual, args } => {
+                    assert_eq!(actual, name);
+                    assert_eq!(args, ["a b"]);
+                    assert_eq!(entry["backend"], "system");
+                }
+                Plan::External { component, .. } => assert_eq!(component.name(), entry["backend"]),
+                Plan::Native { .. } => assert_eq!(name, "echo"),
+            }
+        }
+        assert!(system_program("/tmp/cat").is_none());
+        assert!(system_program("sh").is_none());
+        assert!(system_program("cat").unwrap().is_absolute());
+        assert!(plan(Invocation::Posix("ls".into())).is_err());
     }
 
     #[test]
