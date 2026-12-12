@@ -2,7 +2,13 @@
 
 use std::ffi::OsString;
 
-const USAGE: &str = "files [--ext EXT]... [--glob NAME]... [--exclude GLOB]... [--hidden] [--no-ignore] [--max-depth N] [--sort path|modified] [--reverse] [--null] [--quiet] [--] [DIR ...]";
+const USAGE: &str = "files [--ext EXT]... [--glob NAME]... [--exclude GLOB]... [--hidden] [--no-ignore] [--max-depth N] [--sort path|modified] [--reverse] [--null] [--quiet | --limit N] [--] [DIR ...]";
+
+pub(crate) struct Arguments {
+    pub args: Vec<OsString>,
+    /// Maximum path count and whether the caller requested NUL delimiters.
+    pub limit: Option<(usize, bool)>,
+}
 
 fn directory(path: &str) -> Result<OsString, &'static str> {
     // Keep the same spelling rules even when a request moves between Unix and Windows.
@@ -24,7 +30,7 @@ fn directory(path: &str) -> Result<OsString, &'static str> {
     Ok(dir)
 }
 
-pub(crate) fn arguments(args: &[String]) -> Result<Vec<OsString>, &'static str> {
+pub(crate) fn arguments(args: &[String]) -> Result<Arguments, &'static str> {
     let mut flags: Vec<OsString> = [
         "--no-config",
         "--files",
@@ -38,6 +44,8 @@ pub(crate) fn arguments(args: &[String]) -> Result<Vec<OsString>, &'static str> 
     let mut roots = Vec::new();
     let mut sort = None;
     let mut depth = None;
+    let mut limit = None;
+    let mut null = false;
     let mut reverse = false;
     let mut quiet = false;
     let mut hidden = false;
@@ -58,9 +66,20 @@ pub(crate) fn arguments(args: &[String]) -> Result<Vec<OsString>, &'static str> 
         match arg {
             "--" => positional = true,
             "--hidden" => hidden = true,
-            "--no-ignore" | "--null" => flags.push(arg.into()),
+            "--no-ignore" => flags.push(arg.into()),
+            "--null" => null = true,
             "--reverse" => reverse = true,
             "--quiet" => quiet = true,
+            "--limit" if limit.is_none() => {
+                let n = value()?;
+                if !n.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(USAGE);
+                }
+                let Ok(count @ 1..=10_000) = n.parse::<usize>() else {
+                    return Err("files --limit expects a number from 1 to 10000");
+                };
+                limit = Some(count);
+            }
             "--sort" if sort.is_none() => {
                 sort = Some(match value()? {
                     key @ ("path" | "modified") => key,
@@ -115,10 +134,19 @@ pub(crate) fn arguments(args: &[String]) -> Result<Vec<OsString>, &'static str> 
         if roots.len() > 1 {
             return Err("files --quiet accepts at most one directory");
         }
-        if sort.is_some() || reverse || flags.iter().any(|flag| flag == "--null") {
-            return Err("files --quiet cannot be combined with --sort, --reverse or --null");
+        if sort.is_some() || reverse || null || limit.is_some() {
+            return Err(
+                "files --quiet cannot be combined with --sort, --reverse, --null or --limit",
+            );
         }
         flags.push("--quiet".into());
+    }
+    if limit.is_some() && roots.len() > 1 {
+        return Err("files --limit accepts at most one directory");
+    }
+    // Frame complete paths even when the caller wants newline-delimited output.
+    if null || limit.is_some() {
+        flags.push("--null".into());
     }
     if filtered {
         flags.push("--type=runanvil".into());
@@ -139,15 +167,67 @@ pub(crate) fn arguments(args: &[String]) -> Result<Vec<OsString>, &'static str> 
     }
     flags.push("--".into());
     flags.extend(roots);
-    Ok(flags)
+    Ok(Arguments {
+        args: flags,
+        limit: limit.map(|n| (n, null)),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn plan(args: &[&str]) -> Result<Vec<OsString>, &'static str> {
+    fn parsed(args: &[&str]) -> Result<Arguments, &'static str> {
         arguments(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+    }
+
+    fn plan(args: &[&str]) -> Result<Vec<OsString>, &'static str> {
+        parsed(args).map(|options| options.args)
+    }
+
+    #[test]
+    fn limited_walk_always_frames_paths_and_keeps_the_requested_delimiter() {
+        let default = parsed(&["--limit", "1"]).unwrap();
+        assert_eq!(default.limit, Some((1, false)));
+        assert_eq!(&default.args[5..], ["--null", "--"]);
+        let sorted = parsed(&[
+            "--null",
+            "src",
+            "--limit",
+            "10000",
+            "--sort",
+            "modified",
+            "--reverse",
+            "--null",
+        ])
+        .unwrap();
+        assert_eq!(sorted.limit, Some((10_000, true)));
+        assert_eq!(
+            &sorted.args[5..],
+            ["--null", "--sortr=modified", "--", "src/"]
+        );
+        let literal = parsed(&["--null", "--", "--limit"]).unwrap();
+        assert_eq!(literal.limit, None);
+        assert_eq!(&literal.args[5..], ["--null", "--", "--limit/"]);
+    }
+
+    #[test]
+    fn reject_invalid_limits_and_incompatible_walks() {
+        for args in [
+            &["--limit"][..],
+            &["--limit", "0"],
+            &["--limit", "+1"],
+            &["--limit", "-1"],
+            &["--limit", "1.5"],
+            &["--limit", "10001"],
+            &["--limit", "18446744073709551616"],
+            &["--limit", "5", "--limit", "1"],
+            &["src", "--limit", "2", "--", "tests"],
+            &["--quiet", "--limit", "2"],
+            &["--limit", "2", "--quiet"],
+        ] {
+            assert!(plan(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

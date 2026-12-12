@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod paths;
 #[cfg_attr(all(unix, not(target_os = "windows")), path = "process/unix.rs")]
 #[cfg_attr(windows, path = "process/windows.rs")]
 mod platform;
@@ -42,7 +43,7 @@ pub struct ProcessOutput {
     pub exit_code: Option<i32>,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
-    /// True when the direct child exited and both streams reached EOF before forced cleanup.
+    /// True when the child exited and both requested streams finished before forced cleanup.
     pub capture_complete: bool,
     pub termination: Termination,
 }
@@ -52,9 +53,24 @@ struct Capture {
     bytes: Vec<u8>,
     truncated: bool,
     eof: bool,
+    paths: Option<paths::PathCapture>,
 }
 
 impl Capture {
+    fn poll_stdout(&mut self, child: &mut platform::Child, limit: usize) -> io::Result<bool> {
+        let Some(pipe) = &child.stdout else {
+            return Ok(false);
+        };
+        let progressed = self.poll(pipe, limit)?;
+        if self.paths.as_ref().is_some_and(|p| p.more) {
+            // ripgrep treats a closed reader as a graceful stop. Keep draining
+            // stderr and wait for its real exit status, even on traversal errors.
+            child.stdout.take();
+            self.eof = true;
+        }
+        Ok(progressed)
+    }
+
     fn poll(&mut self, pipe: &platform::Pipe, limit: usize) -> io::Result<bool> {
         let mut buffer = [0; 8192];
         let mut progressed = false;
@@ -66,10 +82,17 @@ impl Capture {
             match pipe.read_available(&mut buffer)? {
                 Some(0) => self.eof = true,
                 Some(n) => {
-                    let keep = n.min(limit.saturating_sub(self.bytes.len()));
-                    self.bytes.extend_from_slice(&buffer[..keep]);
-                    self.truncated |= n > keep;
                     progressed = true;
+                    if let Some(paths) = &mut self.paths {
+                        paths.push(&buffer[..n], &mut self.bytes, limit);
+                        if paths.more {
+                            break;
+                        }
+                    } else {
+                        let keep = n.min(limit.saturating_sub(self.bytes.len()));
+                        self.bytes.extend_from_slice(&buffer[..keep]);
+                        self.truncated |= n > keep;
+                    }
                 }
                 None => break,
             }
@@ -80,11 +103,22 @@ impl Capture {
 
 /// Run one fully resolved executable. The output limit applies independently to each stream.
 pub fn execute(spec: ProcessSpec, cancel: &AtomicBool) -> io::Result<ProcessOutput> {
+    execute_captured(spec, cancel, None).map(|(out, _)| out)
+}
+
+pub(crate) fn execute_captured(
+    spec: ProcessSpec,
+    cancel: &AtomicBool,
+    file_limit: Option<(usize, bool)>,
+) -> io::Result<(ProcessOutput, Option<bool>)> {
     validate_launch_paths(&spec.program, &spec.cwd, spec.bundle_dir.as_deref())?;
     let deadline = Instant::now()
         .checked_add(spec.timeout)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "process deadline overflow"))?;
-    let mut stdout = Capture::default();
+    let mut stdout = Capture {
+        paths: file_limit.map(paths::PathCapture::new),
+        ..Capture::default()
+    };
     let mut stderr = Capture::default();
     let mut exit_code = None;
     let mut termination = Termination::Exited;
@@ -109,7 +143,7 @@ pub fn execute(spec: ProcessSpec, cancel: &AtomicBool) -> io::Result<ProcessOutp
                 exit_code = code;
                 drain_deadline = now.checked_add(EXIT_DRAIN_GRACE);
             }
-            let out_progress = stdout.poll(&child.stdout, spec.output_limit)?;
+            let out_progress = stdout.poll_stdout(&mut child, spec.output_limit)?;
             let err_progress = stderr.poll(&child.stderr, spec.output_limit)?;
             if process_exited && stdout.eof && stderr.eof {
                 capture_complete = true;
@@ -134,7 +168,7 @@ pub fn execute(spec: ProcessSpec, cancel: &AtomicBool) -> io::Result<ProcessOutp
         if !capture_complete {
             let stop_deadline = Instant::now() + STOP_GRACE;
             while !(stdout.eof && stderr.eof) && Instant::now() < stop_deadline {
-                let out_progress = stdout.poll(&child.stdout, spec.output_limit)?;
+                let out_progress = stdout.poll_stdout(&mut child, spec.output_limit)?;
                 let err_progress = stderr.poll(&child.stderr, spec.output_limit)?;
                 if !(out_progress || err_progress) {
                     std::thread::sleep(POLL_INTERVAL);
@@ -143,15 +177,24 @@ pub fn execute(spec: ProcessSpec, cancel: &AtomicBool) -> io::Result<ProcessOutp
         }
     }
 
-    Ok(ProcessOutput {
-        stdout: stdout.bytes,
-        stderr: stderr.bytes,
-        exit_code,
-        stdout_truncated: stdout.truncated,
-        stderr_truncated: stderr.truncated,
-        capture_complete,
-        termination,
-    })
+    let more = stdout.paths.take().and_then(|paths| {
+        let complete = capture_complete && matches!(exit_code, Some(0 | 1));
+        let (truncated, more) = paths.finish(&mut stdout.bytes, complete);
+        stdout.truncated = truncated;
+        more
+    });
+    Ok((
+        ProcessOutput {
+            stdout: stdout.bytes,
+            stderr: stderr.bytes,
+            exit_code,
+            stdout_truncated: stdout.truncated,
+            stderr_truncated: stderr.truncated,
+            capture_complete,
+            termination,
+        },
+        more,
+    ))
 }
 
 pub(crate) const HOST_SUPERVISED_SUPPORTED: bool = cfg!(all(windows, target_pointer_width = "64"));
@@ -403,6 +446,20 @@ mod tests {
     }
 
     #[test]
+    fn a_path_limit_closes_only_stdout_and_keeps_the_real_exit_status() {
+        let fixture = Fixture::new("paths");
+        let spec = fixture_spec(&fixture.0, Duration::from_secs(10), 8192, false);
+        let (result, more) =
+            execute_captured(spec, &AtomicBool::new(false), Some((1, true))).unwrap();
+        assert_eq!(more, Some(true));
+        assert_eq!(result.termination, Termination::Exited);
+        assert_eq!(result.exit_code, Some(2));
+        assert!(result.capture_complete && !result.stdout_truncated);
+        assert!(result.stdout.ends_with(b"first\0"));
+        assert_eq!(result.stderr, b"traversal error");
+    }
+
+    #[test]
     fn drains_large_output_on_both_streams() {
         let result =
             Fixture::new("flood").run(Duration::from_secs(5), 8192, &AtomicBool::new(false));
@@ -519,6 +576,16 @@ mod tests {
             }
             "stdin" => {
                 io::copy(&mut io::stdin().lock(), &mut io::stdout().lock()).unwrap();
+            }
+            "paths" => {
+                let mut out = io::stdout().lock();
+                out.write_all(b"first\0second\0").unwrap();
+                out.flush().unwrap();
+                // Only the reader can stop this loop. A forced stop would lose
+                // both the diagnostic and the chosen status.
+                while out.write_all(&[0; 8192]).is_ok() {}
+                io::stderr().write_all(b"traversal error").unwrap();
+                std::process::exit(2);
             }
             "flood" => {
                 io::stdout().write_all(&vec![b'o'; 512 * 1024]).unwrap();

@@ -71,6 +71,34 @@ try {
     invoke(['exec', '--', 'files', ...args], 125);
   }
 
+  const limitedFiles = ['files', '--ext', 'rs', '--sort', 'path', '--limit'];
+  const first = run([...limitedFiles, '1']);
+  assert.equal(first.stdoutText, 'a.rs\n');
+  assert.equal(first.filesHasMore, true);
+  assert.equal(first.backend, 'ripgrep');
+  assert.equal(invoke(['exec', '--', ...limitedFiles, '1']).stdout, 'a.rs\n');
+  const exact = run([...limitedFiles, '2', '--null']);
+  assert.equal(exact.stdoutText, 'a.rs\0src/中文 文件.rs\0');
+  assert.equal(exact.filesHasMore, false);
+  assert.equal(run([...limitedFiles, '3']).filesHasMore, false);
+  assert.equal(run(['files', '--ext', 'rs']).filesHasMore, undefined);
+  assert.equal(run(['files', '--limit', '1', '--ext', 'absent'], 1).filesHasMore, false);
+  assert.equal(run([...limitedFiles, '2', 'missing-dir'], 2).filesHasMore, undefined);
+  const over = JSON.parse(invoke(['exec', '--json', '--max-output-bytes', '11', '--', ...limitedFiles, '2']).stdout);
+  assert.equal(over.stdoutText, 'a.rs\n');
+  assert.equal(over.stdoutTruncated, true);
+  assert.equal(over.filesHasMore, false);
+  for (const args of [['0'], ['10001'], ['1', '--quiet'], ['1', '.', 'src']]) {
+    invoke(['exec', '--', ...limitedFiles, ...args], 125);
+  }
+  if (!windows) {
+    fs.writeFileSync(path.join(root, 'a\nb.dat'), '');
+    fs.writeFileSync(path.join(root, 'other.dat'), '');
+    const odd = run(['files', '--limit', '1', '--sort', 'path', '--ext', 'dat', '--null']);
+    assert.equal(odd.stdoutText, 'a\nb.dat\0');
+    assert.equal(odd.filesHasMore, true);
+  }
+
   const self = ['processes', '--pid', String(process.pid), '--name', 'NoDe', '--json'];
   const report = run(self);
   assert.equal(report.backend, 'builtin');
@@ -200,6 +228,9 @@ try {
   assert.equal(JSON.parse((await request(self)).stdout).matched, 1);
   await assert.rejects(request(['omnidiff', '--json', ...comparison.slice(1)]),
     e => e.data?.code === 'component_unavailable' && e.data.executionState === 'notStarted');
+  const sampled = await request([...limitedFiles, '1']);
+  assert.equal(sampled.filesHasMore, true);
+  assert.equal(sampled.stdout, first.stdoutText);
   const viaClient = await request(batch);
   assert.equal(viaClient.stdout, ordered);
   assert.equal(viaClient.fallback, undefined);

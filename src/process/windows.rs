@@ -50,7 +50,7 @@ pub(super) struct Child {
     process: OwnedHandle,
     job: OwnedHandle,
     stopped: bool,
-    pub(super) stdout: Pipe,
+    pub(super) stdout: Option<Pipe>,
     pub(super) stderr: Pipe,
 }
 
@@ -81,7 +81,7 @@ impl Child {
             process,
             job,
             stopped: false,
-            stdout,
+            stdout: Some(stdout),
             stderr,
         })
     }

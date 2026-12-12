@@ -7,7 +7,7 @@ use std::{
 pub(super) struct Child {
     inner: std::process::Child,
     stopped: bool,
-    pub(super) stdout: Pipe,
+    pub(super) stdout: Option<Pipe>,
     pub(super) stderr: Pipe,
 }
 
@@ -35,10 +35,10 @@ impl Child {
         let child = Self {
             inner,
             stopped: false,
-            stdout: Pipe(Box::new(stdout)),
+            stdout: Some(Pipe(Box::new(stdout))),
             stderr: Pipe(Box::new(stderr)),
         };
-        child.stdout.make_nonblocking()?;
+        child.stdout.as_ref().unwrap().make_nonblocking()?;
         child.stderr.make_nonblocking()?;
         Ok(child)
     }

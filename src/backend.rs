@@ -111,6 +111,11 @@ pub enum NativeCommand {
 }
 
 pub enum Plan {
+    LimitedFiles {
+        args: Vec<OsString>,
+        count: usize,
+        null: bool,
+    },
     Worker {
         command: &'static str,
         args: Vec<OsString>,
@@ -274,9 +279,17 @@ fn plan_argv(mut argv: Vec<String>) -> Result<Plan, PlanError> {
         return omnidiff_plan(args);
     }
     if name == "files" {
-        return Ok(Plan::External {
-            component: ComponentId::Ripgrep,
-            args: crate::files::arguments(args).map_err(PlanError::invalid)?,
+        let files = crate::files::arguments(args).map_err(PlanError::invalid)?;
+        return Ok(match files.limit {
+            Some((count, null)) => Plan::LimitedFiles {
+                args: files.args,
+                count,
+                null,
+            },
+            None => Plan::External {
+                component: ComponentId::Ripgrep,
+                args: files.args,
+            },
         });
     }
     if let Some(command) = worker_name(&name)
@@ -532,7 +545,7 @@ pub fn capabilities() -> Value {
     let mut registry = base_capabilities();
     let commands = registry["commands"].as_array_mut().expect("command list");
     commands.push(json!({"name":"files","backend":"ripgrep","origin":"RunAnvil",
-        "usage":"files [--ext EXT] [--glob GLOB] [--exclude GLOB] [--quiet | --sort path|modified] [--] [DIR ...]"}));
+        "usage":"files [--ext EXT] [--glob GLOB] [--exclude GLOB] [--quiet | --limit N] [--sort path|modified] [--] [DIR ...]"}));
     commands.push(
         json!({"name":"processes","backend":"builtin","origin":"RunAnvil",
         "usage":"processes [--name TEXT] [--pid PID] [--limit N] [--json]"}),
@@ -837,6 +850,7 @@ mod tests {
                 Plan::External { component, .. } => assert_eq!(component.name(), entry["backend"]),
                 Plan::Worker { command, .. } => assert_eq!(command, name),
                 Plan::Native { .. } => assert_eq!(name, "echo"),
+                Plan::LimitedFiles { .. } => panic!("plain files has no limit"),
                 Plan::PosixShell(_) => panic!("argv must never select a shell"),
             }
         }

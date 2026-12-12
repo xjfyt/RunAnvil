@@ -273,6 +273,9 @@ fn compact_result(result: RunResult) -> Value {
     if let Some(meaning) = result.exit_meaning {
         visible["exitMeaning"] = json!(meaning);
     }
+    if let Some(more) = result.files_has_more {
+        visible["filesHasMore"] = json!(more);
+    }
     if let Some(route) = result.fallback {
         visible["fallback"] = json!(route);
     }
@@ -833,6 +836,7 @@ mod tests {
         let result = compact_result(RunResult {
             fallback: None,
             exit_meaning: None,
+            files_has_more: None,
             stdout_base64: String::new(),
             stderr_base64: "/w==".into(),
             stdout_text: Some("ok".into()),
