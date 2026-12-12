@@ -79,6 +79,10 @@ try {
   assert.equal(listing.truncated, false);
   assert.deepEqual(Object.keys(listing.processes[0]).sort(), ['name', 'pid', 'ppid']);
   assert.equal(listing.processes[0].pid, process.pid);
+  if (process.platform === 'linux') {
+    // The kernel comm can be MainThread. Only the file name may reach the caller.
+    assert.equal(listing.processes[0].name, path.basename(fs.realpathSync(process.execPath)));
+  }
   assert.equal(listing.processes[0].ppid, process.ppid);
   const limited = JSON.parse(run(['processes', '--limit', '1', '--json']).stdoutText);
   assert.equal(limited.truncated, limited.matched > 1);

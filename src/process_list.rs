@@ -1,5 +1,6 @@
 //! One read-only snapshot for the supervised helper. Project only process
-//! names and IDs. Never fetch arguments, the environment or executable paths.
+//! names and IDs. Never fetch arguments or the environment. On Linux the
+//! executable link is used only to extract its basename.
 
 use std::io::{self, Write};
 
@@ -77,7 +78,10 @@ impl Report {
         if query.pid.is_some_and(|wanted| wanted != pid) {
             return;
         }
-        let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
+        let name = name
+            .rsplit(std::path::is_separator)
+            .next()
+            .unwrap_or_default();
         if let Some(needle) = &query.name
             && !name.to_lowercase().contains(needle)
         {
@@ -182,13 +186,22 @@ fn parse_stat(bytes: &[u8]) -> Option<(&[u8], u32)> {
     Some((bytes.get(start..end)?, ppid))
 }
 
+// The kernel comm field is a mutable thread name. Runtimes such as Node
+// can rename the main thread, so prefer the executable when accessible.
+#[cfg(any(target_os = "linux", test))]
+fn linux_name<'a>(exe: Option<&'a std::path::Path>, comm: &'a [u8]) -> std::borrow::Cow<'a, str> {
+    exe.and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| String::from_utf8_lossy(comm))
+}
+
 #[cfg(target_os = "linux")]
 fn snapshot(query: &Query, report: &mut Report) -> io::Result<()> {
     use std::{fs, io::Read};
     let mut visit = |pid| -> io::Result<()> {
         let mut buffer = [0; 4096];
-        let result =
-            fs::File::open(format!("/proc/{pid}/stat")).and_then(|mut file| file.read(&mut buffer));
+        let dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let result = fs::File::open(dir.join("stat")).and_then(|mut file| file.read(&mut buffer));
         let len = match result {
             Ok(len) => len,
             // A process may disappear, or the kernel may restrict visibility.
@@ -202,8 +215,10 @@ fn snapshot(query: &Query, report: &mut Report) -> io::Result<()> {
             }
             Err(e) => return Err(e),
         };
-        if let Some((name, ppid)) = parse_stat(&buffer[..len]) {
-            report.add(query, pid, ppid, &String::from_utf8_lossy(name));
+        if let Some((comm, ppid)) = parse_stat(&buffer[..len]) {
+            // Kernel threads have no exe. Permissions may also allow stat only.
+            let exe = fs::read_link(dir.join("exe")).ok();
+            report.add(query, pid, ppid, &linux_name(exe.as_deref(), comm));
         }
         Ok(())
     };
@@ -351,6 +366,24 @@ mod tests {
         );
         assert!(parse_stat(b"invalid").is_none());
         assert!(parse_stat(b"12 (truncated) R").is_none());
+    }
+
+    #[test]
+    fn linux_uses_only_the_executable_basename_or_falls_back_to_comm() {
+        use std::path::Path;
+        let node = Path::new("/opt/bin/node");
+        assert_eq!(linux_name(Some(node), b"MainThread"), "node");
+        assert_eq!(linux_name(None, b"worker"), "worker");
+        assert_eq!(linux_name(Some(Path::new("/")), b"worker"), "worker");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_names_can_include_backslashes() {
+        let query = query(&["--name", "tool"]).unwrap();
+        let mut report = Report::default();
+        report.add(&query, 5, 1, r"tool\worker");
+        assert_eq!(report.processes[0].name, r"tool\worker");
     }
 
     #[test]
