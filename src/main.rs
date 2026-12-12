@@ -1,4 +1,5 @@
 mod process_list;
+mod smart_diff;
 mod text_tools;
 
 use std::io::{self, Write};
@@ -30,6 +31,9 @@ enum Command {
         /// Group available commands by backend in compact JSON.
         #[arg(long)]
         compact: bool,
+        /// Show at most six common argv examples, filtered by availability.
+        #[arg(long, conflicts_with = "compact")]
+        agent: bool,
     },
     /// Run a registered command with literal arguments.
     Exec {
@@ -110,6 +114,13 @@ fn main() {
             .map(|s| s.into_string())
             .collect();
         let result = match args.as_deref() {
+            Ok([cmd, rest @ ..]) if cmd == "smart-diff" => {
+                let code = smart_diff::run(rest).unwrap_or_else(|error| {
+                    let _ = writeln!(io::stderr().lock(), "diff --smart: {error}");
+                    2
+                });
+                std::process::exit(code);
+            }
             Ok([cmd, rest @ ..]) if cmd == "processes" => process_list::run(rest),
             Ok([cmd, rest @ ..]) if matches!(cmd.as_str(), "slice" | "compact") => {
                 text_tools::run(cmd, rest)
@@ -168,10 +179,12 @@ fn dispatch(
     let components = components.as_deref().or(default_components.as_deref());
     let open = || Runtime::open(components, root.as_deref())?.with_worker(&executable);
     match command {
-        Command::Capabilities { compact } => {
+        Command::Capabilities { compact, agent } => {
             let runtime = open()?;
             let mut stdout = io::stdout().lock();
-            if compact {
+            if agent {
+                serde_json::to_writer(&mut stdout, &runtime.agent_capabilities())?;
+            } else if compact {
                 serde_json::to_writer(&mut stdout, &runtime.compact_capabilities())?;
             } else {
                 serde_json::to_writer_pretty(&mut stdout, &runtime.capabilities())?;

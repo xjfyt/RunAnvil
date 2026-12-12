@@ -291,14 +291,14 @@ fn compact_result(result: RunResult) -> Value {
 fn tool_list(allow_execution: bool, scripts_enabled: bool) -> Value {
     let mut tools = vec![json!({
         "name":"runanvil_capabilities",
-        "description":"Report command availability and limits. Use compact=true to group names by backend.",
-        "inputSchema":{"type":"object","properties":{"compact":{"type":"boolean"}},"additionalProperties":false},
+        "description":"Use agent=true for six or fewer argv examples, or compact=true for command names.",
+        "inputSchema":{"type":"object","properties":{"agent":{"type":"boolean"},"compact":{"type":"boolean"}},"additionalProperties":false},
         "annotations":{"readOnlyHint":true,"openWorldHint":false}
     })];
     if allow_execution {
         let mut run = json!({
             "name":"runanvil_run",
-            "description":"Run a registered command with local user permissions. Choose exactly one of argv or script. maxOutputBytes limits each stream.",
+            "description":"Use literal argv or one trusted script. Runs as local user. maxOutputBytes limits each stream.",
             "inputSchema":{
                 "type":"object",
                 "additionalProperties":false,
@@ -313,9 +313,8 @@ fn tool_list(allow_execution: bool, scripts_enabled: bool) -> Value {
             }
         });
         if !scripts_enabled {
-            run["description"] = json!(
-                "Run a registered command with literal argv under local user permissions. maxOutputBytes limits each stream."
-            );
+            run["description"] =
+                json!("Use literal argv. Runs as local user. maxOutputBytes limits each stream.");
             let schema = &mut run["inputSchema"];
             schema.as_object_mut().unwrap().remove("oneOf");
             schema["properties"]
@@ -325,7 +324,7 @@ fn tool_list(allow_execution: bool, scripts_enabled: bool) -> Value {
             schema["required"] = json!(["argv"]);
         } else if cfg!(unix) {
             run["description"] = json!(
-                "Run a registered argv command or a trusted /bin/sh script with local user permissions. Choose exactly one. maxOutputBytes limits each stream."
+                "Use literal argv or one trusted /bin/sh script. Runs as local user. maxOutputBytes limits each stream."
             );
         }
         tools.push(run);
@@ -458,18 +457,29 @@ fn execute_request(
 }
 
 fn describe(connection: &Connection, id: RequestId, params: &Value) -> io::Result<()> {
-    if !params.as_object().is_some_and(|args| {
-        args.iter()
-            .all(|(key, value)| key == "compact" && value.is_boolean())
-    }) {
+    let compact = params["compact"] == true;
+    let agent = params["agent"] == true;
+    if compact && agent
+        || !params.as_object().is_some_and(|args| {
+            args.iter().all(|(key, value)| {
+                matches!(key.as_str(), "compact" | "agent") && value.is_boolean()
+            })
+        })
+    {
         return connection.send(error(
             Some(&id),
             -32602,
-            "expected optional boolean compact",
+            "use boolean agent or compact, only one may be true",
             None,
         ));
     }
-    let caps = connection.capabilities(params["compact"] == true);
+    let caps = if agent {
+        let mut caps = connection.runtime.agent_capabilities();
+        caps["executionEnabled"] = json!(connection.allow_execution);
+        caps
+    } else {
+        connection.capabilities(compact)
+    };
     let result = match connection.protocol {
         Protocol::JsonRpc => caps,
         Protocol::Mcp => tool_text(caps.to_string(), false),

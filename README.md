@@ -7,7 +7,8 @@
 从 [Releases](https://github.com/xjfyt/RunAnvil/releases) 下载对应平台的基础包 `runanvil-<版本>-<平台>`，校验同一版本的 `SHA256SUMS` 后解压。保留 `components` 子目录。Windows 使用 `.\runanvil.exe`，Linux 和 macOS 使用 `./runanvil`。以下例子假设已把解压目录加入命令搜索路径。
 
 ```sh
-runanvil capabilities --compact
+runanvil capabilities --agent
+runanvil exec -- diff --smart old.py new.py
 runanvil exec -- files --ext rs --sort path src
 runanvil exec -- processes --name node --limit 10 --json
 runanvil exec -- slice src/main.rs:1-20
@@ -37,6 +38,8 @@ Windows 还提供原版 `fdfind` 和 `jqfull`，保留已有 `fd`、`jq` 的用�
 如需精确定位代码变更，可[单独接入 OmniDiff](docs/11-结构化差异.md)。安装后使用 `runanvil exec -- omnidiff --json -- before.py after.py`。普通统一格式补丁继续使用 `diff -u`。
 
 ## Agent 接入
+
+给模型提供 [`capabilities --agent`](docs/13-Agent精简入口.md) 即可获取最多六条常用的字面参数示例。模型只需替换路径或搜索词。只关心代码改在哪里时用 [`diff --smart`](docs/11-结构化差异.md)，直接在基础包中执行。需要安装信息和完整选项时，宿主再查询 `capabilities`。
 
 ```sh
 runanvil serve mcp

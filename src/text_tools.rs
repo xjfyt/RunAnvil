@@ -153,7 +153,7 @@ fn linked(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
-fn open_file(root: &Path, name: &str) -> io::Result<File> {
+pub(crate) fn open_file(root: &Path, name: &str) -> io::Result<File> {
     let invalid = || io::Error::other("expected a relative regular file without links");
     if name.is_empty()
         || name == "-"

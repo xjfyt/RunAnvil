@@ -40,6 +40,16 @@ try {
   const registered = new Map(caps.registry.commands.map(item => [item.name, item]));
   assert.equal(registered.size, caps.registry.commands.length);
   const summary = JSON.parse(invoke(['capabilities', '--compact']));
+  const view = invoke(['capabilities', '--agent']);
+  const agent = JSON.parse(view);
+  assert.ok(Buffer.byteLength(view.trim()) < 512);
+  assert.equal(agent.executionEnabled, undefined);
+  assert.equal(agent.limits.maxOutputBytesPerStream, caps.limits.maxOutputBytesPerStream);
+  assert.equal(agent.limits.maxTimeoutMs, caps.limits.maxTimeoutMs);
+  assert.equal(caps.registry.smartDiff, true);
+  assert.deepEqual(agent.examples.map(row => row.argv[0]),
+    ['files', 'ripgrep', 'slice', 'compact', 'diff', 'processes']);
+  invoke(['capabilities', '--compact', '--agent'], 2);
   assert.deepEqual(summary.registry.dialects, caps.registry.dialects);
   const names = Object.values(summary.registry.commandsByBackend).flat().sort();
   assert.deepEqual(names, caps.registry.commands.filter(c => c.available).map(c => c.name).sort());
