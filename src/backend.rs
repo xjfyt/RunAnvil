@@ -259,6 +259,9 @@ fn plan_argv(mut argv: Vec<String>) -> Result<Plan, PlanError> {
         });
     }
 
+    if cfg!(windows) && name == "ls" && args.first().is_some_and(|flag| flag == "--names") {
+        return Ok(worker_plan("ls-names", &args[1..]));
+    }
     if name == "outline" && args.first().is_some_and(|flag| flag == "--symbols") {
         return Ok(worker_plan("outline", &args[1..]));
     }

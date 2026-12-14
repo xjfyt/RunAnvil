@@ -59,6 +59,25 @@
   },
   "cases": [
     {
+      "id": "ls-names-directory",
+      "argv": ["ls", "--names", "-1a", "--", "中文 空格"],
+      "expected": {
+        "cliExit": 0,
+        "backend": "builtin",
+        "stdout": ".\n..\nnested.txt\n"
+      }
+    },
+    {
+      "id": "ls-names-refuses-parent",
+      "argv": ["ls", "--names", "中文 空格/.."],
+      "expected": {
+        "cliExit": 2,
+        "backend": "builtin",
+        "stdout": "",
+        "stderrContains": "ls --names:"
+      }
+    },
+    {
       "id": "native-echo",
       "argv": [
         "echo",

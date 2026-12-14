@@ -80,6 +80,7 @@ def check_runtime(folder, platform, binary):
     if (caps["version"] != VERSION or caps["schemaVersion"] != 1
             or "{os}-{arch}".format(**caps["platform"]) != platform
             or caps["hostSupervisedExec"] != windows or configured != required
+            or caps["registry"]["lsNames"] != windows
             or not all(caps["registry"][flag] for flag in ("batchSlice", "symbolOutline", "smartDiff"))):
         raise ValueError("extracted runtime capability mismatch")
     if not (folder / "LICENSE").is_file() or not (folder / "licenses/rust-dependencies.json").is_file():
@@ -94,6 +95,7 @@ def check_runtime(folder, platform, binary):
             (Path(tmp) / "input.txt").write_bytes(b"foo red\nfoo blue\n")
             (Path(tmp) / "data.json").write_bytes('{"field":"中文值"}'.encode())
             for argv, expected in [
+                (["ls", "--names", "-1A"], "data.json\ninput.txt"),
                 (["awk", "{print $2}", "input.txt"], "red\nblue"),
                 (["sed", "s/foo/bar/g", "input.txt"], "bar red\nbar blue"),
                 (["jq", "-r", ".field", "data.json"], "中文值"),

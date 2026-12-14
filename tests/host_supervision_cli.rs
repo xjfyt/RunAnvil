@@ -12,6 +12,13 @@ use runanvil::process::{ProcessOutput, ProcessSpec, Termination, execute};
 
 const EXE: &str = env!("CARGO_BIN_EXE_runanvil");
 
+struct Fixture(PathBuf);
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn host_supervised_exec_rejects_missing_root_and_locally_owned_io_settings() {
     let missing_root = Command::new(EXE)
@@ -97,16 +104,74 @@ fn cli_streams_native_output_under_an_existing_job() {
 }
 
 #[test]
+fn names_only_listing_in_a_job_needs_no_coreutils() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+
+    let path = std::env::temp_dir().join(format!("runanvil-ls-{}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    let root = Fixture(path);
+    let child = root.0.join("A");
+    fs::create_dir(&child).unwrap();
+    for name in ["!b", ".dot", "中文 空格"] {
+        fs::write(root.0.join(name), []).unwrap();
+    }
+    fs::File::options()
+        .write(true)
+        .create_new(true)
+        .attributes(FILE_ATTRIBUTE_HIDDEN)
+        .open(root.0.join("hidden"))
+        .unwrap();
+    let list = |args: &[&str]| {
+        let mut argv = vec!["ls", "--names"];
+        argv.extend_from_slice(args);
+        hosted_in(&root.0, &argv, Path::new(EXE))
+    };
+    for (args, expected) in [
+        (&[][..], "!b\n.dot\nA\n中文 空格\n"),
+        (&["-aA"], "!b\n.dot\nA\nhidden\n中文 空格\n"),
+        (
+            &["-A", "-1a", "."],
+            "!b\n.\n..\n.dot\nA\nhidden\n中文 空格\n",
+        ),
+        (&["-1", "--", "./A"], ""),
+    ] {
+        let result = list(args);
+        assert_eq!(result.exit_code, Some(0), "{result:?}");
+        assert!(result.capture_complete && result.stderr.is_empty());
+        assert_eq!(result.stdout, expected.as_bytes());
+    }
+    for args in [
+        &["-la"][..],
+        &["-R"],
+        &["-"],
+        &["A", "A"],
+        &[".dot"],
+        &["no-file"],
+        &["A/.."],
+        &["C:."],
+        &["\\\\host\\share"],
+        &["*"],
+    ] {
+        let result = list(args);
+        assert_eq!(result.exit_code, Some(2), "{args:?}: {result:?}");
+        assert!(result.stdout.is_empty() && result.stderr.starts_with(b"ls --names:"));
+    }
+    for n in 0..1024 {
+        fs::write(child.join(n.to_string()), []).unwrap();
+    }
+    assert_eq!(list(&["A"]).exit_code, Some(0));
+    fs::write(child.join("overflow"), []).unwrap();
+    let over = list(&["A"]);
+    assert_eq!(over.exit_code, Some(2));
+    assert!(over.stdout.is_empty() && over.stderr.starts_with(b"ls --names:"));
+}
+
+#[test]
 #[ignore = "set RUNANVIL_TEST_EXE to the extracted Windows executable"]
 fn hosted_cli_with_verified_ripgrep_preserves_order_delimiters_and_exit_codes() {
     let exe = PathBuf::from(std::env::var_os("RUNANVIL_TEST_EXE").unwrap());
     assert!(exe.is_absolute() && exe.is_file());
-    struct Fixture(PathBuf);
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let path = std::env::temp_dir().join(format!("runanvil-host-list-{}", std::process::id()));
     fs::create_dir(&path).unwrap();
     let root = Fixture(path);
