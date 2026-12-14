@@ -422,14 +422,29 @@ impl Runtime {
     ) -> Result<u32, RuntimeError> {
         check_host(self.root.as_deref())?;
         let cwd = self.resolve_cwd(requested_cwd)?;
-        let plan = Self::plan_args(argv)?;
+        // Only a supervising host opts in. Ordinary CLI, legacy workers
+        // and multi-file compact keep their previous byte contract.
+        let plan = match argv.as_slice() {
+            [cmd, file]
+                if cmd == "compact"
+                    && !file.starts_with('-')
+                    && self.has_worker()
+                    && std::env::var("RUNANVIL_HOST_COMPACT_LINES").as_deref() == Ok("1") =>
+            {
+                Plan::Worker {
+                    command: "compact-lines",
+                    args: vec![file.into()],
+                }
+            }
+            _ => Self::plan_args(argv)?,
+        };
         // A future route change must never bypass framing or add a backend to this profile.
         if stream.is_some()
             && !matches!(
                 &plan,
                 Plan::LimitedFiles { .. }
                     | Plan::Worker {
-                        command: "outline" | "slice-batch" | "smart-diff",
+                        command: "outline" | "slice-batch" | "smart-diff" | "compact-lines",
                         ..
                     }
                     | Plan::External {

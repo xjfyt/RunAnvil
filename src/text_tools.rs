@@ -29,6 +29,13 @@ pub fn run(command: &str, args: &[String]) -> Result<(), String> {
 }
 
 fn render(root: &Path, command: &str, args: &[String]) -> Result<String, String> {
+    if command == "compact-lines" {
+        let [file] = args else {
+            return Err("expected one file".into());
+        };
+        let root = root.canonicalize().map_err(|e| e.to_string())?;
+        return numbered_compact(&root, file);
+    }
     let usage = match command {
         "slice" | "slice-batch" => SLICE,
         "compact" => COMPACT,
@@ -184,6 +191,56 @@ fn render_slices(
         )?;
         append(&mut output, &body)?;
     }
+    Ok(output)
+}
+
+/// Keep line identity before display cleanup. Do not collapse differing
+/// progress lines, merge separated runs, or parse a marker from the input.
+fn numbered_compact(root: &Path, file: &str) -> Result<String, String> {
+    fn emit(out: &mut String, first: usize, last: usize, line: &str) -> Result<(), String> {
+        if first == last {
+            append(out, &format!("{first}: "))?;
+        } else {
+            append(out, &format!("{first}-{last} (x{}): ", last - first + 1))?;
+        }
+        let text = clean(line);
+        // A bare CR must not erase the line number during terminal cleanup.
+        if text.contains('\r') {
+            append(out, &text.replace('\r', "\\r"))?;
+        } else {
+            append(out, &text)?;
+        }
+        append(out, "\n")
+    }
+
+    let mut budget = MAX_INPUT;
+    let mut output = String::new();
+    let mut first = 0;
+    let mut prior = String::new();
+    let mut repeated = false;
+    let count = scan(root, file, &mut budget, 1, |number, line| {
+        if first == 0 || prior != line {
+            if first != 0 {
+                emit(&mut output, first, number - 1, &prior)?;
+            }
+            first = number;
+            prior.clear();
+            prior.push_str(line);
+        } else {
+            repeated = true;
+        }
+        Ok(())
+    })?;
+    if count != 0 {
+        emit(&mut output, first, count, &prior)?;
+    }
+    if repeated {
+        append(
+            &mut output,
+            "[xN = identical source rows. Distinct operations and rate unknown.]\n",
+        )?;
+    }
+    append(&mut output, &format!("[sourceLines={count}]\n"))?;
     Ok(output)
 }
 
@@ -607,6 +664,28 @@ mod tests {
                 .unwrap_err()
                 .contains("output")
         );
+    }
+
+    #[test]
+    fn numbered_runs_keep_positions_and_reject_partial_evidence() {
+        let fix = Fixture::new();
+        fix.file("events", "中\r\n中\r\n\n... [repeated 9 more times]\n中");
+        assert_eq!(
+            fix.call("compact-lines", &["events"]).unwrap(),
+            concat!(
+                "1-2 (x2): 中\n3: \n4: ... [repeated 9 more times]\n5: 中\n",
+                "[xN = identical source rows. Distinct operations and rate unknown.]\n",
+                "[sourceLines=5]\n"
+            )
+        );
+        fix.file("events", "");
+        assert_eq!(
+            fix.call("compact-lines", &["events"]).unwrap(),
+            "[sourceLines=0]\n"
+        );
+        fix.file("events", b"a\nb\n\xff");
+        assert!(fix.call("compact-lines", &["events"]).is_err());
+        assert!(fix.call("compact-lines", &["../events"]).is_err());
     }
 
     #[test]
