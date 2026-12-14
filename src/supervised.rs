@@ -225,7 +225,7 @@ fn listing(mut args: &[String], outline: bool) -> bool {
 
 // Use Windows spelling rules even in portable protocol tests. This screens
 // argv syntax only. The host must check permissions, links and directory entries.
-fn operand(raw: &str) -> bool {
+pub(crate) fn operand(raw: &str) -> bool {
     !raw.is_empty()
         && !raw.starts_with(['-', '/', '\\'])
         && !raw.contains([

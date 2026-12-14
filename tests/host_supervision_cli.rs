@@ -169,6 +169,38 @@ fn names_only_listing_in_a_job_needs_no_coreutils() {
 
 #[test]
 #[ignore = "set RUNANVIL_TEST_EXE to the extracted Windows executable"]
+fn hosted_fastsh_readers_preserve_raw_bytes_and_reject_follow_mode() {
+    let exe = PathBuf::from(std::env::var_os("RUNANVIL_TEST_EXE").unwrap());
+    let path = std::env::temp_dir().join(format!("runanvil-readers-{}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    let root = Fixture(path);
+    let name = "中文 a'b.bin";
+    fs::write(root.0.join(name), b"\0\xff\r\n\r\nlast").unwrap();
+    for (argv, expect) in [
+        (
+            vec!["cat", "--read-file", "--", name],
+            &b"\0\xff\r\n\r\nlast"[..],
+        ),
+        (
+            vec!["head", "--read-file", "-n", "2", name],
+            b"\0\xff\r\n\r\n",
+        ),
+        (vec!["tail", "--read-file", "-n", "2", name], b"\r\nlast"),
+        (vec!["tail", "--read-file", "-c", "4", name], b"last"),
+        (vec!["head", "--read-file", "-c", "0", name], b""),
+    ] {
+        let result = hosted_in(&root.0, &argv, &exe);
+        assert_eq!(result.exit_code, Some(0), "{argv:?}: {result:?}");
+        assert!(result.capture_complete && result.stderr.is_empty());
+        assert_eq!(result.stdout, expect);
+    }
+    let rejected = hosted_in(&root.0, &["tail", "--read-file", "-f", name], &exe);
+    assert_eq!(rejected.exit_code, Some(125));
+    assert!(rejected.stdout.is_empty() && !rejected.stderr.is_empty());
+}
+
+#[test]
+#[ignore = "set RUNANVIL_TEST_EXE to the extracted Windows executable"]
 fn hosted_cli_with_verified_ripgrep_preserves_order_delimiters_and_exit_codes() {
     let exe = PathBuf::from(std::env::var_os("RUNANVIL_TEST_EXE").unwrap());
     assert!(exe.is_absolute() && exe.is_file());
