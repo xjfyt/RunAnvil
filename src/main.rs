@@ -126,7 +126,12 @@ fn main() {
             }
             Ok([cmd, rest @ ..]) if cmd == "outline" => outline::run(rest),
             Ok([cmd, rest @ ..]) if cmd == "processes" => process_list::run(rest),
-            Ok([cmd, rest @ ..]) if matches!(cmd.as_str(), "slice" | "slice-batch" | "compact") => {
+            Ok([cmd, rest @ ..])
+                if matches!(
+                    cmd.as_str(),
+                    "slice" | "slice-batch" | "compact" | "compact-lines"
+                ) =>
+            {
                 text_tools::run(cmd, rest)
             }
             _ => Err("invalid worker arguments".to_owned()),
