@@ -306,6 +306,7 @@ impl Runtime {
         let components = self.components.capabilities();
         let mut registry = backend::capabilities();
         // Worker modes are independent of the ordinary commands' providers.
+        registry["lsNames"] = json!(cfg!(windows) && self.has_worker());
         registry["symbolOutline"] = json!(self.has_worker());
         registry["batchSlice"] = json!(self.has_worker());
         registry["smartDiff"] = json!(self.has_worker());
@@ -369,6 +370,7 @@ impl Runtime {
         }
         *registry = json!({
             "commandsByBackend":groups,
+            "lsNames":registry["lsNames"].take(),
             "symbolOutline":registry["symbolOutline"].take(),
             "batchSlice":registry["batchSlice"].take(),
             "smartDiff":registry["smartDiff"].take(),

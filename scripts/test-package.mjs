@@ -48,6 +48,33 @@ try {
   assert.equal(agent.limits.maxTimeoutMs, caps.limits.maxTimeoutMs);
   assert.equal(caps.registry.symbolOutline, true);
   assert.equal(summary.registry.symbolOutline, true);
+  assert.equal(caps.registry.lsNames, windows);
+  assert.equal(summary.registry.lsNames, windows);
+  if (windows) {
+    assert.equal(registered.get('ls').backend, 'coreutils');
+    assert.equal(run(['ls', '--names', '-1A']), 'a.json\n样本 file.txt\n');
+    // A host launching Coreutils directly can supply a locale. RunAnvil
+    // deliberately clears these variables before spawning its own backends.
+    const reference = spawnSync(path.join(path.dirname(exe), 'components', 'coreutils.exe'), ['ls', '-1a'], {
+      cwd, timeout: 10000, windowsHide: true,
+      env: { ...process.env, LC_ALL: 'C.UTF-8', QUOTING_STYLE: 'literal' },
+    });
+    assert.ifError(reference.error);
+    assert.equal(reference.status, 0);
+    assert.equal(reference.stderr.length, 0);
+    assert.deepEqual(Buffer.from(run(['ls', '--names', '-1a'])), reference.stdout);
+    const junction = path.join(cwd, 'junction');
+    fs.symlinkSync(cwd, junction, 'junction');
+    try {
+      for (const dir of ['.', 'junction']) {
+        const failure = JSON.parse(invoke(['--root', cwd, 'exec', '--json', '--', 'ls', '--names', dir], 2));
+        assert.equal(failure.stdoutText, '');
+        assert.match(failure.stderrText, /link/);
+      }
+    } finally {
+      fs.unlinkSync(junction);
+    }
+  }
   assert.equal(registered.get('outline').backend, windows ? 'fastsh' : 'builtin');
   assert.equal(caps.registry.smartDiff, true);
   assert.equal(caps.registry.batchSlice, true);

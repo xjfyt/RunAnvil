@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod ls_names;
 mod outline;
 mod process_list;
 mod smart_diff;
@@ -117,6 +119,14 @@ fn main() {
             .map(|s| s.into_string())
             .collect();
         let result = match args.as_deref() {
+            #[cfg(windows)]
+            Ok([cmd, rest @ ..]) if cmd == "ls-names" => {
+                if let Err(error) = ls_names::run(rest) {
+                    let _ = writeln!(io::stderr().lock(), "ls --names: {error}");
+                    std::process::exit(2);
+                }
+                Ok(())
+            }
             Ok([cmd, rest @ ..]) if cmd == "smart-diff" => {
                 let code = smart_diff::run(rest).unwrap_or_else(|error| {
                     let _ = writeln!(io::stderr().lock(), "diff --smart: {error}");
