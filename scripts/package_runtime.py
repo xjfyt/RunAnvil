@@ -81,6 +81,7 @@ def check_runtime(folder, platform, binary):
             or "{os}-{arch}".format(**caps["platform"]) != platform
             or caps["hostSupervisedExec"] != windows or configured != required
             or caps["registry"]["lsNames"] != windows
+            or caps["registry"]["fileReaders"] != windows
             or not all(caps["registry"][flag] for flag in ("batchSlice", "symbolOutline", "smartDiff"))):
         raise ValueError("extracted runtime capability mismatch")
     if not (folder / "LICENSE").is_file() or not (folder / "licenses/rust-dependencies.json").is_file():
@@ -96,6 +97,9 @@ def check_runtime(folder, platform, binary):
             (Path(tmp) / "data.json").write_bytes('{"field":"中文值"}'.encode())
             for argv, expected in [
                 (["ls", "--names", "-1A"], "data.json\ninput.txt"),
+                (["cat", "--read-file", "input.txt"], "foo red\nfoo blue"),
+                (["head", "--read-file", "-n", "1", "input.txt"], "foo red"),
+                (["tail", "--read-file", "-c", "5", "input.txt"], "blue"),
                 (["awk", "{print $2}", "input.txt"], "red\nblue"),
                 (["sed", "s/foo/bar/g", "input.txt"], "bar red\nbar blue"),
                 (["jq", "-r", ".field", "data.json"], "中文值"),
@@ -106,6 +110,7 @@ def check_runtime(folder, platform, binary):
                 print(f"PASS {argv[0]}")
         for suite, case in [
             ("host_supervision_cli", "hosted_cli_with_verified_ripgrep_preserves_order_delimiters_and_exit_codes"),
+            ("host_supervision_cli", "hosted_fastsh_readers_preserve_raw_bytes_and_reject_follow_mode"),
             ("supervised_cli", "windows::packaged_backends_preserve_limits_quiet_mode_and_no_matches"),
         ]:
             result = subprocess.check_output(

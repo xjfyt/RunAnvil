@@ -50,6 +50,8 @@ try {
   assert.equal(summary.registry.symbolOutline, true);
   assert.equal(caps.registry.lsNames, windows);
   assert.equal(summary.registry.lsNames, windows);
+  assert.equal(caps.registry.fileReaders, windows);
+  assert.equal(summary.registry.fileReaders, windows);
   if (windows) {
     assert.equal(registered.get('ls').backend, 'coreutils');
     assert.equal(run(['ls', '--names', '-1A']), 'a.json\n样本 file.txt\n');
@@ -63,6 +65,26 @@ try {
     assert.equal(reference.status, 0);
     assert.equal(reference.stderr.length, 0);
     assert.deepEqual(Buffer.from(run(['ls', '--names', '-1a'])), reference.stdout);
+    const raw = "A '中文.bin";
+    fs.writeFileSync(path.join(cwd, raw), Buffer.from([0xff, 0, 13, 10, 13, 10, 65, 10, 66]));
+    try {
+      for (const [selector, ...flags] of [
+        ['cat'], ['head'], ['tail'], ['head', '-n', '0'], ['tail', '-n', '2'],
+        ['head', '-c', '4'], ['tail', '-c', '20'],
+      ]) {
+        const direct = spawnSync(path.join(path.dirname(exe), 'components', 'coreutils.exe'),
+          [selector, ...flags, '--', raw], { cwd, timeout: 10000, windowsHide: true });
+        const read = JSON.parse(invoke(['--root', cwd, 'exec', '--json', '--', selector, '--read-file', ...flags, '--', raw]));
+        assert.ifError(direct.error);
+        assert.equal(direct.status, 0);
+        assert.equal(read.backend, 'fastsh');
+        assert.equal(read.exitCode, direct.status);
+        assert.equal(read.stdoutBase64, direct.stdout.toString('base64'));
+        assert.equal(read.stderrBase64, direct.stderr.toString('base64'));
+      }
+    } finally {
+      fs.unlinkSync(path.join(cwd, raw));
+    }
     const junction = path.join(cwd, 'junction');
     fs.symlinkSync(cwd, junction, 'junction');
     try {

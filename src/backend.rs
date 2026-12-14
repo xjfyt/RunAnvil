@@ -262,6 +262,12 @@ fn plan_argv(mut argv: Vec<String>) -> Result<Plan, PlanError> {
     if cfg!(windows) && name == "ls" && args.first().is_some_and(|flag| flag == "--names") {
         return Ok(worker_plan("ls-names", &args[1..]));
     }
+    if cfg!(windows)
+        && matches!(name.as_ref(), "cat" | "head" | "tail")
+        && args.first().is_some_and(|flag| flag == "--read-file")
+    {
+        return file_reader(&name, &args[1..]);
+    }
     if name == "outline" && args.first().is_some_and(|flag| flag == "--symbols") {
         return Ok(worker_plan("outline", &args[1..]));
     }
@@ -350,29 +356,68 @@ fn plan_argv(mut argv: Vec<String>) -> Result<Plan, PlanError> {
     }
 
     if FASTSH_COMMANDS.contains(&name.as_ref()) {
-        // fastsh's CLI speaks shell text. Quote each argument to preserve it
-        // literally, including embedded quotes and newlines.
-        let capacity = name.len() + args.iter().map(|arg| arg.len() + 3).sum::<usize>();
-        let mut script = String::with_capacity(capacity);
-        script.push_str(&name);
-        for arg in args {
-            script.push_str(" '");
-            let mut rest = arg.as_str();
-            while let Some((head, tail)) = rest.split_once('\'') {
-                script.push_str(head);
-                script.push_str("'\\''");
-                rest = tail;
-            }
-            script.push_str(rest);
-            script.push('\'');
-        }
-        return Ok(fastsh_plan(script));
+        return Ok(fastsh_argv(&name, args.iter().map(String::as_str)));
     }
 
     Err(PlanError {
         code: "unknown_command",
         message: format!("unregistered argv command: {name}"),
     })
+}
+
+fn file_reader(name: &str, mut args: &[String]) -> Result<Plan, PlanError> {
+    let mut words = Vec::with_capacity(4);
+    if name != "cat"
+        && let [flag, count, rest @ ..] = args
+        && matches!(flag.as_str(), "-n" | "-c")
+    {
+        if !count.bytes().all(|b| b.is_ascii_digit())
+            || !matches!(count.parse::<u32>(), Ok(0..=1_048_576))
+        {
+            return Err(PlanError::invalid(
+                "expected a decimal count from 0 to 1048576",
+            ));
+        }
+        words.extend([flag.as_str(), count.as_str()]);
+        args = rest;
+    }
+    if let [sep, rest @ ..] = args
+        && sep == "--"
+    {
+        args = rest;
+    }
+    let [file] = args else {
+        return Err(PlanError::invalid(
+            "expected a single relative file operand",
+        ));
+    };
+    if !crate::supervised::operand(file) {
+        return Err(PlanError::invalid(
+            "expected a literal relative file operand",
+        ));
+    }
+    words.extend(["--", file.as_str()]);
+    Ok(fastsh_argv(name, words.into_iter()))
+}
+
+// fastsh takes a command string. The selector is fixed by the registry and
+// each argument retains its literal spelling, including embedded single quotes.
+fn fastsh_argv<'a>(name: &str, args: impl Iterator<Item = &'a str> + Clone) -> Plan {
+    let capacity = name.len() + args.clone().map(|arg| arg.len() + 3).sum::<usize>();
+    let mut script = String::with_capacity(capacity);
+    script.push_str(name);
+    for arg in args {
+        script.push_str(" '");
+        let mut rest = arg;
+        while let Some((head, tail)) = rest.split_once('\'') {
+            script.push_str(head);
+            script.push_str("'\\''");
+            rest = tail;
+        }
+        script.push_str(rest);
+        script.push('\'');
+    }
+    fastsh_plan(script)
 }
 
 fn worker_name(name: &str) -> Option<&'static str> {
@@ -763,6 +808,68 @@ mod tests {
             }
         }
         assert!(!unique_names.contains("coreutils-manager"));
+    }
+
+    #[test]
+    fn file_readers_preserve_one_literal_operand_and_reject_other_modes() {
+        let args = |words: &[&str]| words.iter().copied().map(str::to_owned).collect::<Vec<_>>();
+        let Plan::External {
+            component,
+            args: prepared,
+        } = file_reader("tail", &args(&["-c", "0007", "--", "dir/a'b.raw"])).unwrap()
+        else {
+            panic!("expected fastsh");
+        };
+        assert_eq!(component, ComponentId::Fastsh);
+        assert_eq!(
+            prepared,
+            [
+                "run",
+                "--quiet",
+                "--",
+                r"tail '-c' '0007' '--' 'dir/a'\''b.raw'"
+            ]
+            .map(OsString::from)
+        );
+        for (name, input) in [
+            ("cat", vec![]),
+            ("cat", vec!["-"]),
+            ("cat", vec!["-n", "f"]),
+            ("cat", vec!["--", "-"]),
+            ("head", vec!["-c", "-10", "f"]),
+            ("tail", vec!["-n", "+2", "f"]),
+            ("tail", vec!["-f", "f"]),
+            ("head", vec!["-n", "1048577", "f"]),
+            ("tail", vec!["-n", "", "f"]),
+            ("tail", vec!["-n", "1K", "f"]),
+            ("cat", vec!["a", "b"]),
+            ("head", vec!["dir/../x"]),
+            ("tail", vec![r"C:\x"]),
+            ("cat", vec!["f:stream"]),
+            ("cat", vec!["NUL.txt"]),
+        ] {
+            assert!(
+                file_reader(name, &args(&input)).is_err(),
+                "{name} {input:?}"
+            );
+        }
+        #[cfg(windows)]
+        for name in ["cat", "head", "tail"] {
+            assert!(matches!(
+                plan(argv(&[name, "f"])),
+                Ok(Plan::External {
+                    component: ComponentId::Coreutils,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                plan(argv(&[name, "--read-file", "f"])),
+                Ok(Plan::External {
+                    component: ComponentId::Fastsh,
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]

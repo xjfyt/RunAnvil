@@ -59,6 +59,21 @@
   },
   "cases": [
     {
+      "id": "file-reader-cat-binary",
+      "argv": ["cat", "--read-file", "--", "binary.dat"],
+      "expected": { "cliExit": 0, "backend": "fastsh", "stdout": { "base64": "AP8KAAQ=" } }
+    },
+    {
+      "id": "file-reader-head-crlf",
+      "argv": ["head", "--read-file", "-n", "1", "dos.txt"],
+      "expected": { "cliExit": 0, "backend": "fastsh", "stdout": "first\r\n" }
+    },
+    {
+      "id": "file-reader-tail-bytes",
+      "argv": ["tail", "--read-file", "-c", "2", "--", "binary.dat"],
+      "expected": { "cliExit": 0, "backend": "fastsh", "stdout": { "base64": "AAQ=" } }
+    },
+    {
       "id": "ls-names-directory",
       "argv": ["ls", "--names", "-1a", "--", "中文 空格"],
       "expected": {
