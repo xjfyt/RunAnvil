@@ -8,7 +8,8 @@ import shutil
 import subprocess
 import tempfile
 
-from package import LOCK, ROOT, VERSION, stage
+from package import LOCK, ROOT, VERSION
+from standalone import stage_standalone
 
 
 def inventory(root):
@@ -71,25 +72,41 @@ def check_commands(program):
         print("PASS 11 extracted host runtime commands")
 
 
-def check_runtime(folder, platform, binary):
+def check_runtime(folder, platform, binary, notices):
     program = folder / binary
     caps = json.loads(subprocess.check_output([program, "capabilities"], timeout=15))
     windows = platform.startswith("windows-")
     required = {"ripgrep", "fastsh"} if windows else {"ripgrep", "fd", "jq"}
     configured = {name for name, fact in caps["components"].items() if fact["configured"]}
-    if (caps["version"] != VERSION or caps["schemaVersion"] != 1
+    if (caps["runtimeLayout"] != "single-executable-v1"
+            or caps["version"] != VERSION or caps["schemaVersion"] != 1
             or "{os}-{arch}".format(**caps["platform"]) != platform
             or caps["hostSupervisedExec"] != windows or configured != required
             or caps["registry"]["lsNames"] != windows
             or caps["registry"]["fileReaders"] != windows
             or not all(caps["registry"][flag] for flag in ("batchSlice", "symbolOutline", "smartDiff"))):
         raise ValueError("extracted runtime capability mismatch")
-    if not (folder / "LICENSE").is_file() or not (folder / "licenses/rust-dependencies.json").is_file():
-        raise ValueError("missing runtime licenses")
-    output = subprocess.check_output([program, "--root", folder, "exec", "--", "files",
-                                      "--no-ignore", "--max-depth", "1", "--ext", "json", "."], timeout=15)
-    if b"sources.json" not in output:
-        raise ValueError("runtime file listing failed")
+    compact = json.loads(subprocess.check_output([program, "capabilities", "--compact"], timeout=8))
+    if any(compact[key] != caps[key] for key in ("runtimeLayout", "components", "hostSupervisedExec")):
+        raise ValueError("compact capabilities differ from the host contract")
+    if subprocess.check_output([program, "--licenses"], timeout=15) != notices:
+        raise ValueError("runtime notices mismatch")
+    # The managed generation contains exactly one executable, even after use.
+    if list(folder.iterdir()) != [program]:
+        raise ValueError("unexpected runtime payload")
+    if not windows:
+        script = "rg --version && fd --version && jq --version"
+        output = subprocess.check_output(
+            [program, "--root", folder, "run", "--dialect", "posix", script], timeout=15)
+        for name in ["ripgrep", "fd", "jq"]:
+            if LOCK["versions"][name].encode() not in output:
+                raise ValueError(f"wrong linked {name} version")
+    with tempfile.TemporaryDirectory(prefix="runanvil untrusted ") as tmp:
+        # A standalone binary must not bind optional manifests, even if supplied explicitly.
+        result = subprocess.run([program, "--components", tmp, "capabilities"],
+                                capture_output=True, timeout=8)
+        if result.returncode != 125 or b"does not accept --components" not in result.stderr:
+            raise ValueError("standalone runtime allowed external components")
     check_commands(program)
     if windows:
         with tempfile.TemporaryDirectory(prefix="runanvil text ") as tmp:
@@ -134,8 +151,10 @@ def package_runtime(platform, output):
     with tempfile.TemporaryDirectory(prefix="runanvil runtime ", dir=output) as tmp:
         root = Path(tmp)
         source = root / "source"
-        binary = stage(platform, source / "runanvil", runtime=True)
+        binary, notices = stage_standalone(platform, source / "runanvil")
         staged = inventory(source)
+        if set(staged) != {Path("runanvil") / binary}:
+            raise ValueError("expected exactly one runtime executable")
         packed = root / name
         # Plain LZMA2, no architecture filters. Keep decoder memory bounded.
         subprocess.run([archiver, "a", "-t7z", "-mx=7", "-m0=LZMA2:d=16m", "-mf=off", "-ms=16m",
@@ -150,7 +169,9 @@ def package_runtime(platform, output):
                        cwd=root, timeout=90, check=True)
         if inventory(unpacked) != staged:
             raise ValueError("runtime archive round-trip mismatch")
-        check_runtime(unpacked / "runanvil", platform, binary)
+        check_runtime(unpacked / "runanvil", platform, binary, notices)
+        if inventory(unpacked) != staged:
+            raise ValueError("runtime wrote files in its installation")
         digest = hashlib.sha256(packed.read_bytes()).hexdigest()
         packed.rename(archive)
         checksum.write_text(f"{digest}  {name}\n", encoding="ascii", newline="\n")

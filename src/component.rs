@@ -156,6 +156,20 @@ impl Components {
         if scope == ComponentScope::Native {
             return Ok(result);
         }
+        #[cfg(runanvil_single)]
+        if directory.is_none() {
+            let program = std::env::current_exe()?;
+            #[cfg(windows)]
+            let ids = [ComponentId::Ripgrep, ComponentId::Fastsh];
+            #[cfg(unix)]
+            let ids = [ComponentId::Ripgrep, ComponentId::Fd, ComponentId::Jq];
+            for id in ids {
+                if !matches!(scope, ComponentScope::Only(selected) if selected != id) {
+                    result.files.insert(id, program.clone());
+                }
+            }
+            return Ok(result);
+        }
         let Some(directory) = directory else {
             return Ok(result);
         };

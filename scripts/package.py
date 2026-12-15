@@ -120,7 +120,7 @@ def cargo_notices(licenses):
     write_json(licenses / "rust-dependencies.json", records)
 
 
-def stage(platform, dest, *, runtime=False):
+def stage(platform, dest):
     windows = platform.startswith("windows-")
     suffix = ".exe" if windows else ""
     binary = "runanvil" + suffix
@@ -139,22 +139,18 @@ def stage(platform, dest, *, runtime=False):
     licenses.mkdir()
     shutil.copy2(source, dest / binary)
     shutil.copyfile(ROOT / "LICENSE", dest / "LICENSE")
-    if not runtime:
-        shutil.copyfile(ROOT / "README.md", dest / "README.md")
-        shutil.copytree(ROOT / "docs", dest / "docs", ignore=shutil.ignore_patterns(".*"))
-        clients = Path("clients/node")
-        (dest / clients).mkdir(parents=True)
-        for script in ["runanvil.mjs", "example.mjs", "bench.mjs", "git-status.mjs"]:
-            shutil.copyfile(ROOT / clients / script, dest / clients / script)
-        adapter = Path("integrations/omnidiff")
-        (dest / adapter).mkdir(parents=True)
-        for file in ["install.py", "lock.json"]:
-            shutil.copyfile(ROOT / adapter / file, dest / adapter / file)
+    shutil.copyfile(ROOT / "README.md", dest / "README.md")
+    shutil.copytree(ROOT / "docs", dest / "docs", ignore=shutil.ignore_patterns(".*"))
+    clients = Path("clients/node")
+    (dest / clients).mkdir(parents=True)
+    for script in ["runanvil.mjs", "example.mjs", "bench.mjs", "git-status.mjs"]:
+        shutil.copyfile(ROOT / clients / script, dest / clients / script)
+    adapter = Path("integrations/omnidiff")
+    (dest / adapter).mkdir(parents=True)
+    for file in ["install.py", "lock.json"]:
+        shutil.copyfile(ROOT / adapter / file, dest / adapter / file)
     manifest = {"schemaVersion": 1, "platform": platform}
     assets = LOCK["platforms"][platform]
-    if runtime and windows:
-        # This host profile relies on its own Coreutils installation.
-        assets = {key: assets[key] for key in ("ripgrep", "fastsh")}
     notices = {key: value for key, value in LOCK["notices"].items() if key.split("-")[0] in assets}
     for key, entry in notices.items():
         shutil.copyfile(fetch(entry), licenses / f"{key}.txt")

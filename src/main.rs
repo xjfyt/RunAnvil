@@ -111,7 +111,14 @@ struct RunFlags {
     json: bool,
 }
 
-fn main() {
+#[cfg(runanvil_single)]
+mod standalone;
+
+fn main() -> std::process::ExitCode {
+    #[cfg(runanvil_single)]
+    if let Some(code) = standalone::dispatch() {
+        return code;
+    }
     // Child-only dispatch. Do not parse input paths as global CLI options.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__worker")) {
         let args: Result<Vec<_>, _> = std::env::args_os()
@@ -150,7 +157,7 @@ fn main() {
             let _ = writeln!(io::stderr().lock(), "{error}");
             std::process::exit(1);
         }
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
     let Cli {
         components,
@@ -191,11 +198,20 @@ fn dispatch(
         return Err("--allow-execution requires --root".into());
     }
     let executable = std::env::current_exe()?;
+    // A single-file installation must never discover adjacent unverified helpers.
+    #[cfg(runanvil_single)]
+    if components.is_some() {
+        return Err("standalone runtime does not accept --components".into());
+    }
+    #[cfg(not(runanvil_single))]
     let default_components = executable
         .parent()
         .map(|dir| dir.join("components"))
         .filter(|dir| dir.join("manifest.json").is_file());
+    #[cfg(not(runanvil_single))]
     let components = components.as_deref().or(default_components.as_deref());
+    #[cfg(runanvil_single)]
+    let components = None;
     let open = || Runtime::open(components, root.as_deref())?.with_worker(&executable);
     match command {
         Command::Capabilities { compact, agent } => {

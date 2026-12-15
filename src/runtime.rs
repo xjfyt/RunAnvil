@@ -325,7 +325,7 @@ impl Runtime {
                 }
             }
         }
-        json!({
+        let report = json!({
             "schemaVersion": 1,
             "version": env!("CARGO_PKG_VERSION"),
             "platform": { "os": std::env::consts::OS, "arch": std::env::consts::ARCH },
@@ -343,7 +343,14 @@ impl Runtime {
                 "defaultTimeoutMs": DEFAULT_TIMEOUT_MS,
                 "maxTimeoutMs": MAX_TIMEOUT_MS,
             },
-        })
+        });
+        #[cfg(runanvil_single)]
+        let report = {
+            let mut report = report;
+            report["runtimeLayout"] = json!("single-executable-v1");
+            report
+        };
+        report
     }
 
     /// Group available commands without repeating each provider and origin.
@@ -466,7 +473,7 @@ impl Runtime {
         let result = match plan {
             Plan::LimitedFiles { args, count, null } => process::execute_host_supervised(
                 self.executable(ComponentId::Ripgrep)?,
-                &args,
+                &component_args(ComponentId::Ripgrep, args),
                 &cwd,
                 None,
                 None,
@@ -506,7 +513,7 @@ impl Runtime {
                 };
                 process::execute_host_supervised(
                     program,
-                    &args,
+                    &component_args(component, args),
                     &cwd,
                     bundle_dir.as_deref(),
                     fastsh_root,
@@ -575,7 +582,7 @@ impl Runtime {
                 let component = ComponentId::Ripgrep;
                 (
                     self.executable(component)?.to_owned(),
-                    args,
+                    component_args(component, args),
                     component.name(),
                     false,
                     None,
@@ -632,7 +639,13 @@ impl Runtime {
                 let bin = matches!(component, ComponentId::Coreutils | ComponentId::Fastsh)
                     .then(|| self.components.bin())
                     .flatten();
-                (path, args, component.name(), shell, bin)
+                (
+                    path,
+                    component_args(component, args),
+                    component.name(),
+                    shell,
+                    bin,
+                )
             }
         };
         let (output, files_has_more) = process::execute_captured(
@@ -677,8 +690,13 @@ impl Runtime {
             ("jq", ComponentId::Jq),
         ] {
             if let Some(path) = self.components.executable(id) {
+                let mode = if cfg!(runanvil_single) {
+                    format!(" __{command}")
+                } else {
+                    String::new()
+                };
                 source.push_str(&format!(
-                    "__runanvil_{command}=$1; shift; {command}() {{ \"$__runanvil_{command}\" \"$@\"; }}\n"
+                    "__runanvil_{command}=$1; shift; {command}() {{ \"$__runanvil_{command}\"{mode} \"$@\"; }}\n"
                 ));
                 paths.push(path.as_os_str().to_owned());
             }
@@ -716,6 +734,22 @@ impl Runtime {
         }
         Ok(cwd)
     }
+}
+
+// The selector is fixed by the registry. Keep the child boundary for supervision,
+// termination, stdin and output limits, even when the code is linked into this image.
+fn component_args(id: ComponentId, mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    if cfg!(runanvil_single) {
+        let selector = match id {
+            ComponentId::Fastsh => "__fastsh",
+            ComponentId::Ripgrep => "__rg",
+            ComponentId::Fd => "__fd",
+            ComponentId::Jq => "__jq",
+            _ => unreachable!("not a linked component"),
+        };
+        args.insert(0, selector.into());
+    }
+    args
 }
 
 fn check_host(root: Option<&Path>) -> Result<(), RuntimeError> {

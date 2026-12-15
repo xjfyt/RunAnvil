@@ -27,6 +27,7 @@ jobs:
           persist-credentials: false
       - run: python3 scripts/test-release.py
       - run: python3 scripts/test-compat.py
+      - run: python3 scripts/test-standalone.py
       - id: plan
         env:
           BUILD_TARGET: ${{ inputs.target }}
@@ -39,7 +40,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       MACOSX_DEPLOYMENT_TARGET: '12.0'
       PYTHONUTF8: '1'
@@ -54,13 +55,11 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - if: runner.os != 'Linux'
-        run: cargo build --release --locked
       - if: runner.os == 'Linux'
         run: |
-          target="$(uname -m)-unknown-linux-musl"
-          rustup target add "$target"
-          cargo build --release --locked --target "$target"
+          rustup target add "$(uname -m)-unknown-linux-musl"
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
       - if: runner.os == 'macOS'
         run: command -v 7zz || command -v 7z || brew install sevenzip
       - if: runner.os == 'Linux'
@@ -105,5 +104,5 @@ jobs:
           if [[ "$PRERELEASE" == true ]]; then flags=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" \
             --title "RunAnvil ${GITHUB_REF_NAME#runtime-v} · Host runtime" \
-            --notes "Unsigned 7z archives for Windows, macOS and Linux on x64 and ARM64. Verify SHA256SUMS before extraction. Windows hosts supply Coreutils separately. This runtime omits optional extras and client libraries." \
+            --notes "Unsigned 7z archives for Windows, macOS and Linux on x64 and ARM64. Verify SHA256SUMS before extraction. One executable per archive. Run --licenses for notices. Windows hosts supply Coreutils separately. Requires a host supporting single-executable-v1." \
             *.7z *.7z.sha256 SHA256SUMS
