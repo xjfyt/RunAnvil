@@ -1,6 +1,6 @@
 [package]
 name = "runanvil"
-version = "0.3.1"
+version = "0.3.2"
 license = "MIT"
 repository = "https://github.com/xjfyt/RunAnvil"
 edition = "2024"
@@ -31,6 +31,9 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(runanvil_single)'] }
 
 [profile.release]
 lto = "fat"
