@@ -74,8 +74,19 @@ def check_commands(program):
 
 def check_runtime(folder, platform, binary, notices):
     program = folder / binary
-    caps = json.loads(subprocess.check_output([program, "capabilities"], timeout=15))
     windows = platform.startswith("windows-")
+    full = json.loads(subprocess.check_output([program, "capabilities"], timeout=15))
+    if windows:
+        # The MiWork provisioner reads the compact receipt from a worker
+        # without PATH or user environment settings.
+        env = {"TMP": str(folder), "TEMP": str(folder)}
+        if system_root := os.environ.get("SystemRoot"):
+            env["SystemRoot"] = system_root
+        compact = json.loads(subprocess.check_output(
+            [program, "capabilities", "--compact"], cwd=folder, env=env, timeout=8))
+    else:
+        compact = json.loads(subprocess.check_output([program, "capabilities", "--compact"], timeout=8))
+    caps = compact
     required = {"ripgrep", "fastsh"} if windows else {"ripgrep", "fd", "jq"}
     configured = {name for name, fact in caps["components"].items() if fact["configured"]}
     if (caps["runtimeLayout"] != "single-executable-v1"
@@ -86,9 +97,11 @@ def check_runtime(folder, platform, binary, notices):
             or caps["registry"]["fileReaders"] != windows
             or not all(caps["registry"][flag] for flag in ("batchSlice", "symbolOutline", "smartDiff"))):
         raise ValueError("extracted runtime capability mismatch")
-    compact = json.loads(subprocess.check_output([program, "capabilities", "--compact"], timeout=8))
-    if any(compact[key] != caps[key] for key in ("runtimeLayout", "components", "hostSupervisedExec")):
-        raise ValueError("compact capabilities differ from the host contract")
+    fields = ("schemaVersion", "version", "platform", "runtimeLayout", "components", "hostSupervisedExec")
+    if (any(full[key] != compact[key] for key in fields)
+            or any(full["registry"][key] != compact["registry"][key]
+                   for key in ("lsNames", "fileReaders", "batchSlice", "symbolOutline", "smartDiff"))):
+        raise ValueError("compact and full capabilities disagree on the host contract")
     if subprocess.check_output([program, "--licenses"], timeout=15) != notices:
         raise ValueError("runtime notices mismatch")
     # The managed generation contains exactly one executable, even after use.
