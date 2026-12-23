@@ -166,6 +166,16 @@ def stage_standalone(platform, dest):
         return compile_runtime(Path(temp), platform, dest)
 
 
+def cargo_environment(target):
+    env = dict(os.environ, CARGO_TARGET_DIR=str(TARGET))
+    if target == "aarch64-unknown-linux-musl":
+        # ripgrep uses jemalloc on 64-bit musl. Its configure probes link
+        # atomics too, so use ARMv8 instructions without GCC's outline helpers.
+        key = "CFLAGS_aarch64_unknown_linux_musl"
+        env[key] = (env.get(key, "") + " -mno-outline-atomics").strip()
+    return env
+
+
 def compile_runtime(build, platform, dest):
     from compat import inspect_program
     prepare(build)
@@ -179,7 +189,7 @@ def compile_runtime(build, platform, dest):
         folder /= target
     windows = platform.startswith("windows-")
     payload = notices(build, target, [] if windows else prepare_jq(build, platform))
-    env = dict(os.environ, CARGO_TARGET_DIR=str(TARGET))
+    env = cargo_environment(target)
     if platform.startswith("macos-"):
         env["MACOSX_DEPLOYMENT_TARGET"] = "12.0"
     subprocess.run(args, cwd=build, check=True, timeout=1800, env=env)

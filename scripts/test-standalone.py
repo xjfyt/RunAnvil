@@ -8,10 +8,21 @@ from unittest.mock import patch
 import zlib
 
 from package import ROOT, LOCK, VERSION
-from standalone import SOURCES, edit, notices
+from standalone import SOURCES, cargo_environment, edit, notices
 
 
 class StandaloneTests(unittest.TestCase):
+    def test_jemalloc_atomics_only_for_linux_arm64_musl(self):
+        key = "CFLAGS_aarch64_unknown_linux_musl"
+        with patch("standalone.os.environ", {"CFLAGS": "-g", key: "-fPIC"}):
+            env = cargo_environment("aarch64-unknown-linux-musl")
+            self.assertEqual(env["CFLAGS"], "-g")
+            self.assertEqual(env[key], "-fPIC -mno-outline-atomics")
+            for target in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"):
+                self.assertEqual(cargo_environment(target)[key], "-fPIC")
+        with patch("standalone.os.environ", {}):
+            self.assertEqual(cargo_environment("aarch64-unknown-linux-musl")[key], "-mno-outline-atomics")
+
     def test_lock(self):
         lock = tomllib.loads((ROOT / "scripts/runtime.Cargo.lock").read_text("utf8"))
         versions = {p["name"]: p["version"] for p in lock["package"] if "source" not in p}
