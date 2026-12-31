@@ -20,8 +20,14 @@ use std::path::{Path, PathBuf};
 
 // UPSTREAM_HELPERS
 
-pub fn run(cmd: String) -> anyhow::Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
+pub fn run(cmd: String, host_supervised: bool) -> anyhow::Result<()> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if host_supervised {
+        // One literal command per child. Leave blocking workers and script
+        // concurrency alone; avoid a scheduler thread per logical CPU.
+        builder.worker_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(2)));
+    }
+    let rt = builder
         .enable_all()
         .thread_stack_size(8 * 1024 * 1024)
         .build()?;

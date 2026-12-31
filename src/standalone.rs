@@ -18,7 +18,7 @@ pub fn dispatch() -> Option<std::process::ExitCode> {
         }
         Some("__rg") => Some(ripgrep::main()),
         #[cfg(windows)]
-        Some("__fastsh") => {
+        Some("__fastsh" | "__fastsh_host") => {
             let args: Vec<_> = args.collect();
             if let [run, quiet, sep, cmd] = args.as_slice()
                 && run == "run"
@@ -26,7 +26,7 @@ pub fn dispatch() -> Option<std::process::ExitCode> {
                 && sep == "--"
                 && let Some(cmd) = cmd.to_str()
             {
-                if let Err(error) = fastsh::run(cmd.to_owned()) {
+                if let Err(error) = fastsh::run(cmd.to_owned(), command == "__fastsh_host") {
                     eprintln!("fastsh: {error:#}");
                     std::process::exit(1);
                 }

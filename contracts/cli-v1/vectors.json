@@ -933,6 +933,16 @@
       "expected": { "cliExit": 0, "backend": "fastsh", "stdout": "1-alpha\n2:beta\n3-gamma\n" }
     },
     {
+      "id": "rg-case-insensitive-grouped-context",
+      "argv": ["rg", "-ni", "-C", "1", "BETA", "source.txt"],
+      "expected": { "cliExit": 0, "backend": "fastsh", "stdout": "1-alpha\n2:beta\n3-gamma\n" }
+    },
+    {
+      "id": "rg-case-insensitive-fixed-literal",
+      "argv": ["rg", "-nFi", "B.TA", "source.txt"],
+      "expected": { "cliExit": 1, "backend": "fastsh", "stdout": "" }
+    },
+    {
       "id": "rg-fixed-no-match",
       "argv": ["rg", "-n", "-F", "b.ta", "source.txt"],
       "expected": { "cliExit": 1, "backend": "fastsh", "stdout": "" }

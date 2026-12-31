@@ -201,6 +201,37 @@ fn hosted_fastsh_readers_preserve_raw_bytes_and_reject_follow_mode() {
 
 #[test]
 #[ignore = "set RUNANVIL_TEST_EXE to the extracted Windows executable"]
+fn hosted_rg_preserves_context_and_distinguishes_errors() {
+    let exe = PathBuf::from(std::env::var_os("RUNANVIL_TEST_EXE").unwrap());
+    let path = std::env::temp_dir().join(format!("runanvil-rg-{}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    let root = Fixture(path);
+    let name = "日志 a'b.txt";
+    let original = "前文\r\nAPIxv1\r\nError api.v1\r\n后文\r\n";
+    fs::write(root.0.join(name), original).unwrap();
+    for (argv, expected, status) in [
+        (
+            vec!["rg", "-ni", "-C", "1", "error", name],
+            "2-APIxv1\n3:Error api.v1\n4-后文\n",
+            0,
+        ),
+        (vec!["rg", "-nFi", "API.V1", name], "3:Error api.v1\n", 0),
+        (vec!["rg", "-ni", "absent", name], "", 1),
+        (vec!["rg", "-n", "[", name], "", 2),
+        (vec!["rg", "-n", "error", "missing.log"], "", 2),
+    ] {
+        let output = hosted_in(&root.0, &argv, &exe);
+        assert_eq!(output.termination, Termination::Exited);
+        assert_eq!(output.exit_code, Some(status), "{argv:?}: {output:?}");
+        assert!(output.capture_complete && !output.stdout_truncated && !output.stderr_truncated);
+        assert_eq!(output.stdout, expected.as_bytes(), "{argv:?}");
+        assert_eq!(output.stderr.is_empty(), status != 2, "{argv:?}");
+    }
+    assert_eq!(fs::read(root.0.join(name)).unwrap(), original.as_bytes());
+}
+
+#[test]
+#[ignore = "set RUNANVIL_TEST_EXE to the extracted Windows executable"]
 fn hosted_cli_with_verified_ripgrep_preserves_order_delimiters_and_exit_codes() {
     let exe = PathBuf::from(std::env::var_os("RUNANVIL_TEST_EXE").unwrap());
     assert!(exe.is_absolute() && exe.is_file());

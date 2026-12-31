@@ -32,17 +32,19 @@ def check_commands(program):
             ("after.txt", "one\nother\nthree\n"),
             ("发票 示例.py", "def issue_invoice(entry, tax):\n    return entry + tax\n"),
             ("events.log", "ok\nok\nok\nfatal error\n"),
+            ("日志 示例.txt", "before\nAPIxv1\nError api.v1\nlast\n"),
             ("sample.json", '{"text":"中文"}\n'),
         ]:
             (root / name).write_bytes(text.encode())
 
-        def probe(argv, status=0, meaning=None):
+        def probe(argv, status=0, meaning=None, backend=None):
             result = subprocess.run([program, "--root", root, "exec", "--json", "--", *argv],
                                     capture_output=True, timeout=15)
             receipt = json.loads(result.stdout)
             if (result.returncode != status or receipt["exitCode"] != status
                     or receipt.get("exitMeaning") != meaning or receipt["termination"] != "exited"
-                    or not receipt["captureComplete"] or receipt["stdoutTruncated"]
+                    or not receipt["captureComplete"] or receipt["stdoutTruncated"] or receipt["stderrTruncated"]
+                    or (backend is not None and receipt["backend"] != backend)
                     or bool(receipt["stderrText"]) != (status == 2)):
                 raise ValueError(f"unexpected runtime result for {argv}: {receipt}")
             return receipt["stdoutText"].strip()
@@ -60,6 +62,22 @@ def check_commands(program):
             raise ValueError("log compaction mismatch")
         if probe(["ripgrep", "--no-config", "-n", "fatal", "events.log"]) != "4:fatal error":
             raise ValueError("search line number mismatch")
+        # MiWork uses the rg selector. On Windows the ripgrep smoke test above
+        # exercises a different component and cannot cover this command.
+        engine = "fastsh" if os.name == "nt" else "ripgrep"
+        for args, expected in [
+            (["-ni", "-C", "1", "error"], "2-APIxv1\n3:Error api.v1\n4-last"),
+            (["-nFi", "API.V1"], "3:Error api.v1"),
+            (["-n", "-i", "-A", "1", "error"], "3:Error api.v1\n4-last"),
+            (["-n", "-B1", "Error"], "2-APIxv1\n3:Error api.v1"),
+        ]:
+            if probe(["rg", *args, "日志 示例.txt"], backend=engine) != expected:
+                raise ValueError(f"unexpected single-file rg output: {args}")
+        if probe(["rg", "-ni", "absent", "日志 示例.txt"], 1, "noMatch", engine):
+            raise ValueError("unexpected rg output without a match")
+        for pattern, name in [("[", "日志 示例.txt"), ("error", "missing.log")]:
+            if probe(["rg", "-n", pattern, name], 2, backend=engine):
+                raise ValueError("unexpected rg output on failure")
         if probe(["jq", "-r", ".text", "sample.json"]) != "中文":
             raise ValueError("UTF-8 JSON mismatch")
         if probe(["diff", "--smart", "before.txt", "before.txt"]):
@@ -69,7 +87,7 @@ def check_commands(program):
         if probe(["files", "--quiet", "--ext", "absent", "."], 1, "noMatch"):
             raise ValueError("unexpected quiet output")
         probe(["diff", "--smart", "before.txt", "missing.txt"], 2)
-        print("PASS 11 extracted host runtime commands")
+        print("PASS 18 extracted host runtime commands")
 
 
 def check_runtime(folder, platform, binary, notices):
@@ -141,6 +159,7 @@ def check_runtime(folder, platform, binary, notices):
         for suite, case in [
             ("host_supervision_cli", "hosted_cli_with_verified_ripgrep_preserves_order_delimiters_and_exit_codes"),
             ("host_supervision_cli", "hosted_fastsh_readers_preserve_raw_bytes_and_reject_follow_mode"),
+            ("host_supervision_cli", "hosted_rg_preserves_context_and_distinguishes_errors"),
             ("supervised_cli", "windows::packaged_backends_preserve_limits_quiet_mode_and_no_matches"),
         ]:
             result = subprocess.check_output(

@@ -473,7 +473,7 @@ impl Runtime {
         let result = match plan {
             Plan::LimitedFiles { args, count, null } => process::execute_host_supervised(
                 self.executable(ComponentId::Ripgrep)?,
-                &component_args(ComponentId::Ripgrep, args),
+                &component_args(ComponentId::Ripgrep, args, true),
                 &cwd,
                 None,
                 None,
@@ -513,7 +513,7 @@ impl Runtime {
                 };
                 process::execute_host_supervised(
                     program,
-                    &component_args(component, args),
+                    &component_args(component, args, true),
                     &cwd,
                     bundle_dir.as_deref(),
                     fastsh_root,
@@ -582,7 +582,7 @@ impl Runtime {
                 let component = ComponentId::Ripgrep;
                 (
                     self.executable(component)?.to_owned(),
-                    component_args(component, args),
+                    component_args(component, args, false),
                     component.name(),
                     false,
                     None,
@@ -641,7 +641,7 @@ impl Runtime {
                     .flatten();
                 (
                     path,
-                    component_args(component, args),
+                    component_args(component, args, false),
                     component.name(),
                     shell,
                     bin,
@@ -738,9 +738,14 @@ impl Runtime {
 
 // The selector is fixed by the registry. Keep the child boundary for supervision,
 // termination, stdin and output limits, even when the code is linked into this image.
-fn component_args(id: ComponentId, mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+fn component_args(
+    id: ComponentId,
+    mut args: Vec<std::ffi::OsString>,
+    host_supervised: bool,
+) -> Vec<std::ffi::OsString> {
     if cfg!(runanvil_single) {
         let selector = match id {
+            ComponentId::Fastsh if host_supervised => "__fastsh_host",
             ComponentId::Fastsh => "__fastsh",
             ComponentId::Ripgrep => "__rg",
             ComponentId::Fd => "__fd",
