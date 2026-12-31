@@ -105,4 +105,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" \
             --title "RunAnvil ${GITHUB_REF_NAME#runtime-v} · Host runtime" \
             --notes "Unsigned 7z archives for Windows, macOS and Linux on x64 and ARM64. Verify SHA256SUMS before extraction. One executable per archive. Run --licenses for notices. Windows hosts supply Coreutils separately. Requires a host supporting single-executable-v1." \
-            *.7z *.7z.sha256 SHA256SUMS
+            *.7z SHA256SUMS

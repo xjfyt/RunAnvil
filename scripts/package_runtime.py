@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 
@@ -12,15 +13,21 @@ from package import LOCK, ROOT, VERSION
 from standalone import stage_standalone
 
 
-def inventory(root):
-    files = {}
-    for path in root.rglob("*"):
-        if path.is_symlink() or not (path.is_file() or path.is_dir()):
-            raise ValueError(f"unexpected runtime entry: {path.name}")
-        if path.is_file():
-            with path.open("rb") as source:
-                files[path.relative_to(root)] = hashlib.file_digest(source, "sha256").hexdigest()
-    return files
+def runtime_digest(root, binary):
+    """Reject even empty sidecar directories before hashing the sole executable."""
+    folder = root / "runanvil"
+    program = folder / binary
+    for parent, expected in ((root, folder), (folder, program)):
+        if ([p.name for p in parent.iterdir()] != [expected.name]
+                or expected.is_symlink()
+                or (os.name == "nt" and expected.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+            raise ValueError("expected exactly one runtime executable")
+        if expected == folder and not folder.is_dir():
+            raise ValueError("invalid runtime directory")
+    if not program.is_file() or not program.stat().st_size:
+        raise ValueError("missing or empty runtime executable")
+    with program.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def check_commands(program):
@@ -184,25 +191,23 @@ def package_runtime(platform, output):
         root = Path(tmp)
         source = root / "source"
         binary, notices = stage_standalone(platform, source / "runanvil")
-        staged = inventory(source)
-        if set(staged) != {Path("runanvil") / binary}:
-            raise ValueError("expected exactly one runtime executable")
+        staged = runtime_digest(source, binary)
         packed = root / name
         # Plain LZMA2, no architecture filters. Keep decoder memory bounded.
         subprocess.run([archiver, "a", "-t7z", "-mx=7", "-m0=LZMA2:d=16m", "-mf=off", "-ms=16m",
                         "-mmt=1", "-mtm=off", "-mta=off", "-mtc=off", "-bd", "-bb0", packed, "--", "runanvil"],
                        cwd=source, timeout=180, check=True)
-        raw = sum((source / p).stat().st_size for p in staged)
+        raw = (source / "runanvil" / binary).stat().st_size
         size = packed.stat().st_size
         if size > 10 * 1024**2 or raw > 26 * 1024**2:
             raise ValueError("runtime size budget exceeded")
         unpacked = root / "extracted"
         subprocess.run([archiver, "x", "-bd", "-bb0", "-y", f"-o{unpacked}", "--", packed],
                        cwd=root, timeout=90, check=True)
-        if inventory(unpacked) != staged:
+        if runtime_digest(unpacked, binary) != staged:
             raise ValueError("runtime archive round-trip mismatch")
         check_runtime(unpacked / "runanvil", platform, binary, notices)
-        if inventory(unpacked) != staged:
+        if runtime_digest(unpacked, binary) != staged:
             raise ValueError("runtime wrote files in its installation")
         digest = hashlib.sha256(packed.read_bytes()).hexdigest()
         packed.rename(archive)

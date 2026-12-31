@@ -167,7 +167,8 @@ def stage_standalone(platform, dest):
 
 
 def cargo_environment(target):
-    env = dict(os.environ, CARGO_TARGET_DIR=str(TARGET))
+    # Only the single-file host build trades inlining for a smaller download.
+    env = dict(os.environ, CARGO_TARGET_DIR=str(TARGET), CARGO_PROFILE_RELEASE_OPT_LEVEL="s")
     if target == "aarch64-unknown-linux-musl":
         # ripgrep uses jemalloc on 64-bit musl. Its configure probes link
         # atomics too, so use ARMv8 instructions without GCC's outline helpers.
